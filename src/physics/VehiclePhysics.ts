@@ -1,0 +1,192 @@
+import type { DriveInput } from '../controls/types.ts'
+import { RewindBuffer } from './RewindBuffer.ts'
+import type { VehicleConfig } from './vehicles.ts'
+
+export type SignalState = 'off' | 'left' | 'right'
+export type Gear = 'D' | 'R'
+
+/** Flat so it can be copied cheaply into the rewind buffer. Yaw is positive to the left. */
+export interface VehicleState {
+  x: number
+  z: number
+  heading: number
+  /** Signed m/s along the car's forward axis. */
+  speed: number
+  yawRate: number
+  /** Road-wheel angle in radians; positive is right. */
+  steerAngle: number
+  throttle: number
+  brake: number
+  /** Positive is nose down. */
+  pitch: number
+  pitchRate: number
+  /** Positive leans right. */
+  roll: number
+  rollRate: number
+  wheelSpin: number
+  gear: Gear
+  signal: SignalState
+  /** Set once the wheel has turned far enough for the signal to self-cancel. */
+  signalArmed: boolean
+  signalClock: number
+}
+
+export const PHYSICS_DT = 1 / 120
+export const REWIND_SECONDS = 5
+
+const GRAVITY = 9.81
+const DEG = Math.PI / 180
+const THROTTLE_LAG = 0.25
+const BRAKE_LAG = 0.12
+const YAW_LAG = 0.15
+const BODY_FREQUENCY = 2 * Math.PI * 1.4
+const BODY_DAMPING = 0.5
+/** Button steering stays below this lateral acceleration so a held key cannot throw the car. */
+const COMFORT_LATERAL_ACCEL = 3.5
+const ANALOG_STEER_RATE = 240 * DEG
+const SHIFT_MAX_SPEED = 0.3
+const SIGNAL_ARM_ANGLE = 6 * DEG
+const SIGNAL_CANCEL_ANGLE = 2 * DEG
+const SIGNAL_PERIOD = 0.7
+
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
+const approach = (v: number, target: number, step: number) => v + clamp(target - v, -step, step)
+const lag = (v: number, target: number, tau: number, dt: number) =>
+  tau < 1e-4 ? target : v + (target - v) * (1 - Math.exp(-dt / tau))
+
+export class VehiclePhysics {
+  readonly config: VehicleConfig
+  readonly maxSteerAngle: number
+  readonly state: VehicleState = {
+    x: 0, z: 0, heading: 0, speed: 0, yawRate: 0, steerAngle: 0, throttle: 0, brake: 0,
+    pitch: 0, pitchRate: 0, roll: 0, rollRate: 0, wheelSpin: 0,
+    gear: 'D', signal: 'off', signalArmed: false, signalClock: 0,
+  }
+  private history = new RewindBuffer<VehicleState>(Math.round(REWIND_SECONDS / PHYSICS_DT))
+
+  constructor(config: VehicleConfig) {
+    this.config = config
+    // The outer front tire traces the turning circle; solve for the center-line steering angle.
+    const outerRadius = config.turningCircle / 2
+    const rearRadius = Math.sqrt(outerRadius ** 2 - config.wheelbase ** 2) - config.track / 2
+    this.maxSteerAngle = Math.atan(config.wheelbase / rearRadius)
+  }
+
+  /** Advances one PHYSICS_DT. */
+  step(input: DriveInput): void {
+    this.history.push(this.state)
+    const dt = PHYSICS_DT
+    this.stepSteering(input, dt)
+    const accel = this.stepSpeed(input, dt)
+    this.stepMotion(dt)
+    this.stepBody(accel, dt)
+    this.stepSignal(dt)
+  }
+
+  /** Goes back up to REWIND_SECONDS. Returns false when there is no history. */
+  rewind(): boolean {
+    return this.history.restoreOldest(this.state)
+  }
+
+  toggleGear(): void {
+    const s = this.state
+    if (Math.abs(s.speed) <= SHIFT_MAX_SPEED) s.gear = s.gear === 'D' ? 'R' : 'D'
+  }
+
+  toggleSignal(side: 'left' | 'right'): void {
+    const s = this.state
+    s.signal = s.signal === side ? 'off' : side
+    s.signalArmed = false
+    s.signalClock = 0
+  }
+
+  get signalLit(): boolean {
+    return this.state.signal !== 'off' && this.state.signalClock % SIGNAL_PERIOD < SIGNAL_PERIOD / 2
+  }
+
+  private stepSteering(input: DriveInput, dt: number): void {
+    const s = this.state
+    const c = this.config
+    if (input.analogSteer) {
+      s.steerAngle = approach(s.steerAngle, input.steer * this.maxSteerAngle, ANALOG_STEER_RATE * dt)
+      return
+    }
+    const v2 = s.speed ** 2
+    const comfort = (COMFORT_LATERAL_ACCEL * (c.wheelbase + c.understeer * v2)) / Math.max(v2, 0.01)
+    const limit = Math.min(this.maxSteerAngle, Math.atan(comfort))
+    const target = input.steer * limit
+    // Slower hands at speed; the wheel centers itself when the button is released.
+    const scale = clamp(limit / this.maxSteerAngle, 0.25, 1)
+    const returning = target === 0 || target * s.steerAngle < 0 || Math.abs(target) < Math.abs(s.steerAngle)
+    s.steerAngle = approach(s.steerAngle, target, (returning ? c.steerReturnRate : c.steerRate) * scale * dt)
+  }
+
+  private stepSpeed(input: DriveInput, dt: number): number {
+    const s = this.state
+    const c = this.config
+    s.throttle = lag(s.throttle, input.throttle, THROTTLE_LAG, dt)
+    s.brake = lag(s.brake, input.brake, BRAKE_LAG, dt)
+
+    const before = s.speed
+    const speed = Math.abs(before)
+    let force = s.throttle * Math.min(c.maxDriveForce, c.wheelPower / Math.max(speed, 1))
+    // The brake overrides the engine, so pressing both pedals always stops the car.
+    force *= 1 - Math.min(1, s.brake * 2)
+    if (s.gear === 'R') force *= -0.6 * clamp((c.maxReverseSpeed + before) / 1.5, 0, 1)
+    s.speed += (force / c.mass) * dt
+
+    const resistance =
+      c.maxBrakeDecel * s.brake ** c.brakeCurve +
+      c.coastDecel * (1 - s.throttle) +
+      (c.aeroDrag * speed * speed) / c.mass
+    s.speed = approach(s.speed, 0, resistance * dt)
+    return (s.speed - before) / dt
+  }
+
+  private stepMotion(dt: number): void {
+    const s = this.state
+    const c = this.config
+    const v = s.speed
+    const speed = Math.abs(v)
+    let target = (-v * Math.tan(s.steerAngle)) / (c.wheelbase + c.understeer * v * v)
+    const gripLimit = c.maxLateralAccel / Math.max(speed, 0.1)
+    target = clamp(target, -gripLimit, gripLimit)
+    // Lag fades out at low speed so the car never keeps turning once stopped.
+    s.yawRate = lag(s.yawRate, target, YAW_LAG * Math.min(1, speed / 6), dt)
+
+    s.heading += s.yawRate * dt
+    const sin = Math.sin(s.heading)
+    const cos = Math.cos(s.heading)
+    // The car pivots about its rear axle, so its center also swings sideways.
+    const lateral = s.yawRate * (c.wheelbase / 2)
+    s.x += (v * sin + lateral * cos) * dt
+    s.z += (v * cos - lateral * sin) * dt
+    s.wheelSpin = (s.wheelSpin + (v / c.wheelRadius) * dt) % (2 * Math.PI)
+  }
+
+  /** Damped springs that make the body dive, squat and lean. */
+  private stepBody(accel: number, dt: number): void {
+    const s = this.state
+    const c = this.config
+    const pitchTarget = (-accel / GRAVITY) * c.pitchPerG
+    const rollTarget = ((s.speed * s.yawRate) / GRAVITY) * c.rollPerG
+    const k = BODY_FREQUENCY ** 2
+    const d = 2 * BODY_DAMPING * BODY_FREQUENCY
+    s.pitchRate += (k * (pitchTarget - s.pitch) - d * s.pitchRate) * dt
+    s.pitch += s.pitchRate * dt
+    s.rollRate += (k * (rollTarget - s.roll) - d * s.rollRate) * dt
+    s.roll += s.rollRate * dt
+  }
+
+  private stepSignal(dt: number): void {
+    const s = this.state
+    if (s.signal === 'off') return
+    s.signalClock += dt
+    const toward = s.signal === 'right' ? s.steerAngle : -s.steerAngle
+    if (toward > SIGNAL_ARM_ANGLE) s.signalArmed = true
+    else if (s.signalArmed && toward < SIGNAL_CANCEL_ANGLE) {
+      s.signal = 'off'
+      s.signalArmed = false
+    }
+  }
+}
