@@ -9,6 +9,7 @@ import { DebugHud } from './ui/DebugHud.ts'
 import { ModeSelector } from './ui/ModeSelector.ts'
 import { RewindButton } from './ui/RewindButton.ts'
 import { CameraRig } from './world/CameraRig.ts'
+import { disposeModel, loadVehicleModel } from './world/loadVehicleModel.ts'
 import { createPlaceholderModel } from './world/placeholderModel.ts'
 import { TestGrid } from './world/TestGrid.ts'
 import { VehicleRig } from './world/VehicleRig.ts'
@@ -40,9 +41,19 @@ const bus = new EventBus()
 const physics = new VehiclePhysics(DEFAULT_VEHICLE)
 const input = new InputManager(ui, bus)
 const grid = new TestGrid(renderer.capabilities.getMaxAnisotropy())
-const rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICLE)
+// The simple box SUV stands in until the real model arrives, and stays if it cannot load.
+let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICLE)
 const cameras = new CameraRig(DEFAULT_VEHICLE)
 scene.add(grid.group, rig.root)
+loadVehicleModel(DEFAULT_VEHICLE)
+  .then((model) => {
+    const loaded = new VehicleRig(model, DEFAULT_VEHICLE)
+    scene.remove(rig.root)
+    disposeModel(rig.root)
+    rig = loaded
+    scene.add(rig.root)
+  })
+  .catch((error: unknown) => console.warn('Keeping the placeholder SUV: the vehicle model did not load.', error))
 
 const previous: VehicleState = { ...physics.state }
 const shown: VehicleState = { ...physics.state }

@@ -37,6 +37,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for data flow and the roadmap.
 - Vehicle `.glb` files live in `public/models/` (e.g. `/models/nordic_cx90.glb`) and use exactly these child mesh names:
   `Car_Body`, `Cockpit_Interior`, `Steering_Wheel`, `Wheel_FL`, `Wheel_FR`, `Wheel_RL`, `Wheel_RR`,
   `Signal_Left_F`, `Signal_Left_R`, `Signal_Right_F`, `Signal_Right_R`
+- Optional dash meshes are children of `Cockpit_Interior`: `Dash_GPS_Screen` (GPS display surface) and `Dash_Mascot` (Easter egg; toggle with `visible`).
 - Load public files via `import.meta.env.BASE_URL`; a hard-coded leading `/` breaks on GitHub Pages.
 
 ### 3. Browser and mobile performance
