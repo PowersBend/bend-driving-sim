@@ -34,6 +34,7 @@ export class VehicleRig {
   private steeringWheel: Part
   private leftSignals: THREE.MeshStandardMaterial[]
   private rightSignals: THREE.MeshStandardMaterial[]
+  private mascot: THREE.Object3D | undefined
   private steeringRatio: number
   private spin = new THREE.Quaternion()
   private steer = new THREE.Quaternion()
@@ -57,6 +58,7 @@ export class VehicleRig {
       return material
     }
 
+    this.mascot = model.getObjectByName('Dash_Mascot')
     this.wheels = WHEELS.map(part)
     this.steeringWheel = part('Steering_Wheel')
     this.leftSignals = LEFT_SIGNALS.map(signal)
@@ -64,6 +66,11 @@ export class VehicleRig {
     this.sprung.add(find('Car_Body'), find('Cockpit_Interior'), this.steeringWheel.object,
       ...[...LEFT_SIGNALS, ...RIGHT_SIGNALS].map(find))
     this.root.add(this.sprung, ...this.wheels.map((w) => w.object))
+  }
+
+  /** Not every car has a mascot. */
+  showMascot(): void {
+    if (this.mascot) this.mascot.visible = true
   }
 
   update(state: VehicleState, pose: GroundPose, signalLit: boolean): void {

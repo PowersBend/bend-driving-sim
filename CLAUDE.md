@@ -12,6 +12,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for data flow and the roadmap.
 ## Commands
 - `npm run dev`: local dev server
 - `npm run build`: type-check and production build (must pass before work is called done)
+- `npm test`: Vitest unit tests for physics and rules
 
 ## Non-negotiable rules
 

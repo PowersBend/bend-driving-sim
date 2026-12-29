@@ -39,6 +39,31 @@ export interface MapView {
   heading: number
 }
 
+export type ScoreTier = 'gold' | 'green' | 'yellow' | 'red'
+export type ScoreRule = 'turnSignal' | 'laneChange' | 'stopSign' | 'redLight' | 'roundabout' | 'flashingYellow'
+
+/** One graded maneuver. */
+export interface ScoreEvent {
+  rule: ScoreRule
+  tier: ScoreTier
+  percent: number
+  title: string
+  /** A calm coaching line, written to be read aloud. */
+  message: string
+  /** The Oregon law behind the rule. */
+  citation: string
+  /** What was measured, such as "105 ft". Empty if there is nothing to show. */
+  measured: string
+  /** Average of every score so far, this one included. */
+  average: number
+  count: number
+}
+
+export interface FeedbackSettings {
+  sound: boolean
+  voice: boolean
+}
+
 interface EventMap {
   action: Action
   /** The driver picked a control mode. */
@@ -48,6 +73,13 @@ interface EventMap {
   telemetry: Telemetry
   mapChanged: MapView
   spawnRequested: SpawnPoint
+  score: ScoreEvent
+  /** Rewinding took back scores from the rewound seconds. */
+  scoresRewound: { removed: number; average: number; count: number }
+  /** The driver switched sound or voice on or off. */
+  feedbackToggled: keyof FeedbackSettings
+  feedbackChanged: FeedbackSettings
+  mascotUnlocked: void
 }
 
 type Handler<K extends keyof EventMap> = (payload: EventMap[K]) => void
@@ -60,6 +92,11 @@ export class EventBus {
     telemetry: new Set(),
     mapChanged: new Set(),
     spawnRequested: new Set(),
+    score: new Set(),
+    scoresRewound: new Set(),
+    feedbackToggled: new Set(),
+    feedbackChanged: new Set(),
+    mascotUnlocked: new Set(),
   }
 
   on<K extends keyof EventMap>(event: K, handler: Handler<K>): void {

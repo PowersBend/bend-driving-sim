@@ -1,5 +1,5 @@
 import type { ControlMode } from '../controls/types.ts'
-import type { EventBus } from '../events.ts'
+import type { EventBus, FeedbackSettings } from '../events.ts'
 
 const MODES: { mode: ControlMode; title: string; detail: string }[] = [
   { mode: 'keyboard', title: 'PC Keyboard', detail: 'W / S gas and brake, A / D steer, or arrows' },
@@ -7,7 +7,12 @@ const MODES: { mode: ControlMode; title: string; detail: string }[] = [
   { mode: 'wheel', title: 'USB Wheel / Gamepad', detail: 'Plug it in, then press any button' },
 ]
 
-/** The Controls button and its small panel: control modes and the key legend. Driving continues while it is open. */
+const FEEDBACK: { key: keyof FeedbackSettings; label: string }[] = [
+  { key: 'sound', label: 'Sounds' },
+  { key: 'voice', label: 'Voice' },
+]
+
+/** The Controls button and its small panel: control modes, sound switches and the key legend. Driving continues while it is open. */
 export class ModeSelector {
   private button = document.createElement('button')
   private panel = document.createElement('div')
@@ -44,6 +49,23 @@ export class ModeSelector {
       this.options.set(mode, option)
       this.panel.append(option)
     }
+    const switches = document.createElement('div')
+    switches.className = 'feedback-row'
+    for (const { key, label } of FEEDBACK) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'mode-option'
+      button.addEventListener('click', () => {
+        button.blur()
+        bus.emit('feedbackToggled', key)
+      })
+      bus.on('feedbackChanged', (settings) => {
+        button.textContent = `${label}: ${settings[key] ? 'on' : 'off'}`
+        button.setAttribute('aria-pressed', String(settings[key]))
+      })
+      switches.append(button)
+    }
+    this.panel.append(switches)
     const legend = document.createElement('p')
     legend.className = 'mode-keys'
     legend.innerHTML = `

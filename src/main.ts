@@ -7,15 +7,19 @@ import type { ControlMode } from './controls/types.ts'
 import { EventBus, type SpawnPoint } from './events.ts'
 import { PHYSICS_DT, VehiclePhysics, type VehicleState } from './physics/VehiclePhysics.ts'
 import { DEFAULT_VEHICLE } from './physics/vehicles.ts'
+import { InstructorFeedback } from './rules/InstructorFeedback.ts'
+import { OregonRulesEngine } from './rules/OregonRulesEngine.ts'
 import { DebugHud } from './ui/DebugHud.ts'
 import { ModeSelector } from './ui/ModeSelector.ts'
 import { RewindButton } from './ui/RewindButton.ts'
+import { ScoreToast } from './ui/ScoreToast.ts'
 import { CityMap } from './ui/CityMap.ts'
 import { CameraRig } from './world/CameraRig.ts'
 import { loadCityMap } from './world/cityMap.ts'
 import { disposeModel, loadVehicleModel } from './world/loadVehicleModel.ts'
 import { createPlaceholderModel } from './world/placeholderModel.ts'
 import { HorizonRing } from './world/HorizonRing.ts'
+import { IntersectionProps } from './world/IntersectionProps.ts'
 import { TileStreamer } from './world/TileStreamer.ts'
 import { VehicleRig, type GroundPose } from './world/VehicleRig.ts'
 
@@ -55,16 +59,21 @@ const physics = new VehiclePhysics(DEFAULT_VEHICLE)
 const input = new InputManager(ui, canvas, bus)
 const tiles = new TileStreamer()
 const horizon = new HorizonRing()
+const props = new IntersectionProps()
+const rules = new OregonRulesEngine(bus, DEFAULT_VEHICLE.length)
+let navVersion = 0
+let mascotUnlocked = false
 // The simple box SUV stands in until the real model arrives, and stays if it cannot load.
 let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICLE)
 const cameras = new CameraRig(DEFAULT_VEHICLE)
-scene.add(horizon.group, tiles.group, rig.root)
+scene.add(horizon.group, tiles.group, props.group, rig.root)
 loadVehicleModel(DEFAULT_VEHICLE)
   .then((model) => {
     const loaded = new VehicleRig(model, DEFAULT_VEHICLE)
     scene.remove(rig.root)
     disposeModel(rig.root)
     rig = loaded
+    if (mascotUnlocked) rig.showMascot()
     scene.add(rig.root)
   })
   .catch((error: unknown) => console.warn('Keeping the placeholder SUV: the vehicle model did not load.', error))
@@ -93,6 +102,7 @@ function setMapOpen(open: boolean): void {
 /** Puts the car at rest somewhere new, with the camera and ground pose already there. */
 function spawnAt({ x, y, z, heading }: SpawnPoint): void {
   physics.placeAt(x, y, z, heading)
+  rules.reset()
   Object.assign(previous, physics.state)
   Object.assign(pose, { y, slope: 0, bank: 0 })
   accumulator = 0
@@ -120,6 +130,7 @@ bus.on('action', (action) => {
   else if (action === 'toggleCamera') cameras.toggle()
   else if (action === 'toggleLookLock') cameras.toggleLookLock()
   else if (action === 'rewind' && physics.rewind()) {
+    rules.rewind()
     Object.assign(previous, physics.state)
     cameras.snap(physics.state.heading)
   }
@@ -131,6 +142,12 @@ ui.append(toolbar)
 new ModeSelector(toolbar, bus)
 new CityMap(toolbar, ui, bus, loadCityMap)
 new RewindButton(toolbar, bus)
+new ScoreToast(ui, bus)
+bus.on('mascotUnlocked', () => {
+  mascotUnlocked = true
+  rig.showMascot()
+})
+new InstructorFeedback(bus).start()
 // Choosing a mode by hand ends auto-detection until the page is reloaded.
 const stopAutoDetect = autoDetectMode(applyMode)
 bus.on('modeSelected', (mode) => {
@@ -196,6 +213,7 @@ function frame(now: number): void {
     while (accumulator >= PHYSICS_DT) {
       Object.assign(previous, physics.state)
       physics.step(input.drive)
+      rules.step(physics.state, PHYSICS_DT)
       accumulator -= PHYSICS_DT
     }
   }
@@ -206,6 +224,12 @@ function frame(now: number): void {
   for (const key of SMOOTHED) shown[key] = previous[key] + (s[key] - previous[key]) * alpha
 
   tiles.update(shown.x, shown.z)
+  if (navVersion !== tiles.navVersion) {
+    navVersion = tiles.navVersion
+    rules.loadRoads(tiles.loadedNav())
+    props.rebuild(tiles.loadedNav())
+  }
+  props.update(rules.time)
   followGround(dt)
   rig.update(shown, pose, physics.signalLit)
   cameras.update(shown, pose, rig, input.look, dt)

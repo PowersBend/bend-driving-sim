@@ -36,6 +36,8 @@ interface Tile {
 /** Keeps the 3x3 map tiles around the car loaded and answers questions about the ground. */
 export class TileStreamer {
   readonly group = new THREE.Group()
+  /** Goes up whenever `loadedNav` changes. */
+  navVersion = 0
   private manifest: TileManifest | null = null
   private available = new Set<string>()
   private tiles = new Map<string, Tile>()
@@ -166,6 +168,7 @@ export class TileStreamer {
       if (this.wanted(tx, tz)) {
         this.tiles.set(id, { tx, tz, scene, nav, ramps: collectRamps(nav) })
         this.group.add(scene)
+        this.navVersion++
       } else {
         disposeGeometry(scene)
       }
@@ -179,6 +182,7 @@ export class TileStreamer {
 
   private unload(id: string, tile: Tile): void {
     this.tiles.delete(id)
+    this.navVersion++
     this.group.remove(tile.scene)
     disposeGeometry(tile.scene)
   }

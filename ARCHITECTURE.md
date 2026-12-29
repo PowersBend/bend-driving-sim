@@ -30,9 +30,14 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
 | `src/world/loadVehicleModel.ts` | Stage 2 | Loads a car's `.glb` and frees replaced models |
 | `src/world/CameraRig.ts` | Stage 2 | Chase and cockpit cameras with look-around; head turns follow a smooth spring |
 | `src/world/` Smart Bubble | Planned | See below |
-| `src/rules/` | Planned | Scoring and audio feedback |
+| `src/world/signalPhases.ts` | Stage 4 | Signal timing as a pure function of time, shared by the lights and the rules |
+| `src/world/IntersectionProps.ts` | Stage 4 | Instanced stop signs, yield signs and signal heads for the loaded tiles |
+| `src/rules/OregonRulesEngine.ts` | Stage 4 | Follows the car through junctions, roundabouts and lanes, and emits `score` |
+| `src/rules/rules.ts` | Stage 4 | Tier thresholds and ORS citations |
+| `src/rules/RoadContext.ts` | Stage 4 | Nav data near the car, indexed for the rules |
+| `src/rules/InstructorFeedback.ts` | Stage 4 | Synthesized relay clicks and chimes, spoken tips, mascot unlock |
 | `src/modes/` | Planned | Tutorial Planner, Guided GPS, Exam GPS, Free Drive, Ghost Instructor |
-| `src/ui/` | Stage 1 (partial) | Controls panel, debug HUD, rewind button, city map (`CityMap.ts`) |
+| `src/ui/` | Stage 1 (partial) | Controls panel, debug HUD, rewind button, city map (`CityMap.ts`), score toast (`ScoreToast.ts`) |
 
 ## City map
 - `M` or the Map button opens it. Driving pauses and nothing is rendered behind it. It is a user-opened overlay, so the HUD coverage limit does not apply.
@@ -62,9 +67,16 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - **Horizon:** traced from real elevations, so peaks sit on their true bearings. Heights are exaggerated 1.8x.
 - **License:** the on-screen "© OpenStreetMap contributors" credit is required.
 
+## Scoring
+- `main.ts` calls `rules.step` once per physics step, so `rewind` restores both together and takes back scores from the rewound seconds. Signals run on the same clock.
+- **Signals:** 90-130 ft is Gold, 50-200 ft is Green, and any other matching signal is Yellow. No signal, or one that starts mid-turn, is Red. The law asks for at least 100 ft, so the coach says so below that. If the last turn left under 90 ft of road, the thresholds scale to the room there was.
+- **Stops:** judged from 6 m before the line to 3 m past it. Any roll under 5 mph is Yellow. Turning on red after a stop is legal (ORS 811.360): right, or left onto a one-way street.
+- **Not graded:** turns into driveways and parking lots, and lane changes on roads whose lanes are inferred. Inferred signals and arrows never score Red.
+- **Yielding** needs a `TrafficQuery`, passed to `OregonRulesEngine`. Until Smart Bubble traffic provides one, flashing yellow turns are not graded, and roundabouts are graded on the exit signal only.
+- **Tests:** `npm test`. They drive a synthetic crossroads and the baked Reed Market & Bond roundabout.
+
 ## Planned systems
 - **Smart Bubble:** traffic and pedestrians exist only near the player, using pooled instances.
-- **Scoring:** every maneuver earns Gold (100%), Green (80%), Yellow (50%) or Red (0%), with Web Audio/TTS feedback.
 - **HUD layers:** three event-driven layers totaling under 15% of the screen, clear of the center windshield.
 
 ## Roadmap

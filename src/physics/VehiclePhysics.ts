@@ -40,17 +40,15 @@ const GRAVITY = 9.81
 const DEG = Math.PI / 180
 const THROTTLE_LAG = 0.25
 const BRAKE_LAG = 0.12
-const YAW_LAG = 0.15
+const YAW_LAG = 0.12
 const BODY_FREQUENCY = 2 * Math.PI * 1.4
 const BODY_DAMPING = 0.5
-/**
- * Button steering stays below a lateral acceleration so a held key cannot throw the car:
- * brisk in town, easing off smoothly between the two speeds below for stability.
- */
-const CITY_LATERAL_ACCEL = 4.5
-const FAST_LATERAL_ACCEL = 2.5
-const CITY_SPEED = 30 * 0.44704
-const FAST_SPEED = 55 * 0.44704
+const MPH = 0.44704
+/** Yaw follows the front wheels exactly up to the first speed; tire lag builds in by the second. */
+const YAW_LAG_SPEEDS = [10 * MPH, 25 * MPH] as const
+const CRAWL_SPEEDS = [5 * MPH, 15 * MPH] as const
+/** Hands slow down between these speeds, for stability. */
+const FAST_SPEEDS = [30 * MPH, 55 * MPH] as const
 const ANALOG_STEER_RATE = 240 * DEG
 const SHIFT_MAX_SPEED = 0.3
 const SIGNAL_ARM_ANGLE = 6 * DEG
@@ -129,16 +127,29 @@ export class VehiclePhysics {
       s.steerAngle = approach(s.steerAngle, input.steer * this.maxSteerAngle, ANALOG_STEER_RATE * dt)
       return
     }
-    const v2 = s.speed ** 2
-    const fast = smoothstep(CITY_SPEED, FAST_SPEED, Math.abs(s.speed))
-    const accel = CITY_LATERAL_ACCEL + (FAST_LATERAL_ACCEL - CITY_LATERAL_ACCEL) * fast
-    const comfort = (accel * (c.wheelbase + c.understeer * v2)) / Math.max(v2, 0.01)
-    const limit = Math.min(this.maxSteerAngle, Math.atan(comfort))
+    const speed = Math.abs(s.speed)
+    const limit = this.steerCap(speed)
     const target = input.steer * limit
-    // Full rate in town, slower hands at speed. The wheel centers itself when the button is released.
-    const scale = 1 + (clamp(limit / this.maxSteerAngle, 0.25, 1) - 1) * fast
+    // The wheel centers itself when the button is released.
+    const scale = 1 + (clamp(limit / this.maxSteerAngle, 0.25, 1) - 1) * smoothstep(...FAST_SPEEDS, speed)
+    const crawl = 1 - smoothstep(...CRAWL_SPEEDS, speed)
     const returning = target === 0 || target * s.steerAngle < 0 || Math.abs(target) < Math.abs(s.steerAngle)
-    s.steerAngle = approach(s.steerAngle, target, (returning ? c.steerReturnRate : c.steerRate) * scale * dt)
+    const rate = returning ? c.steerReturnRate : c.steerRate
+    s.steerAngle = approach(s.steerAngle, target, (rate + Math.max(0, c.crawlSteerRate - rate) * crawl) * scale * dt)
+  }
+
+  /**
+   * Farthest the front wheels turn for button steering. Between the configured points the angle falls
+   * by a power of speed, as the angle for a given cornering force does. The tires may let go sooner.
+   */
+  steerCap(speed: number): number {
+    const caps = this.config.steerCaps
+    if (speed <= caps[0][0]) return Math.min(this.maxSteerAngle, caps[0][1])
+    let i = 1
+    while (i < caps.length - 1 && speed > caps[i][0]) i++
+    const [v0, a0] = caps[i - 1]
+    const [v1, a1] = caps[i]
+    return Math.min(this.maxSteerAngle, a0 * (speed / v0) ** (Math.log(a1 / a0) / Math.log(v1 / v0)))
   }
 
   private stepSpeed(input: DriveInput, dt: number): number {
@@ -171,8 +182,7 @@ export class VehiclePhysics {
     let target = (-v * Math.tan(s.steerAngle)) / (c.wheelbase + c.understeer * v * v)
     const gripLimit = c.maxLateralAccel / Math.max(speed, 0.1)
     target = clamp(target, -gripLimit, gripLimit)
-    // Lag fades out at low speed so the car never keeps turning once stopped.
-    s.yawRate = lag(s.yawRate, target, YAW_LAG * Math.min(1, speed / 6), dt)
+    s.yawRate = lag(s.yawRate, target, YAW_LAG * smoothstep(...YAW_LAG_SPEEDS, speed), dt)
 
     s.heading += s.yawRate * dt
     const sin = Math.sin(s.heading)

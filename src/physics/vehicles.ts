@@ -19,6 +19,10 @@ export interface VehicleConfig {
   /** Road-wheel speed (rad/s) for button steering, and for its return to center, at city speeds. */
   steerRate: number
   steerReturnRate: number
+  /** Faster steering while creeping, so tight turns from a stop bite at once. */
+  crawlSteerRate: number
+  /** Most road-wheel angle that buttons can reach at each speed (m/s), slowest first. Below the first, full lock. */
+  steerCaps: [speed: number, angle: number][]
   /** Extra steering needed as speed rises (s²/m); higher means more understeer. */
   understeer: number
   maxLateralAccel: number
@@ -40,6 +44,7 @@ export interface VehicleConfig {
 }
 
 const deg = Math.PI / 180
+const mph = 0.44704
 
 /** De-badged 2008 XC90 lookalike. Handling values are tuned approximations. */
 export const NORDIC_CX90: VehicleConfig = {
@@ -57,8 +62,10 @@ export const NORDIC_CX90: VehicleConfig = {
   steeringRatio: 16,
   steerRate: 80 * deg,
   steerReturnRate: 110 * deg,
+  crawlSteerRate: 170 * deg,
+  steerCaps: [[10 * mph, 32.7 * deg], [30 * mph, 15 * deg], [55 * mph, 7.5 * deg]],
   understeer: 0.0035,
-  maxLateralAccel: 7.4,
+  maxLateralAccel: 8.5,
   maxDriveForce: 8200,
   wheelPower: 135_000,
   maxBrakeDecel: 8.2,

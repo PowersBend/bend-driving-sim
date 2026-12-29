@@ -72,7 +72,29 @@ html, body {
 .mode-option strong { font-size: 13px; }
 .mode-option span, .mode-keys { font-size: 11px; color: #c3ccd4; }
 .mode-keys { margin: 2px 0 0; line-height: 1.8; }
+/* Key names are no use on a touchscreen, and the panel has to fit a phone. */
+@media (pointer: coarse) { .mode-keys { display: none; } }
+.feedback-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 13px; }
 kbd { padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+
+/* Scores */
+.score-toast {
+  --tier: #8fa3b3;
+  position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px;
+  width: max-content; max-width: min(340px, calc(100% - 20px)); padding: 7px 12px 7px 8px;
+  background: var(--panel); border-radius: 8px; border-left: 5px solid var(--tier);
+}
+.score-toast strong { min-width: 46px; text-align: center; font-size: 16px; color: var(--tier); }
+.score-toast b, .score-toast span { display: block; }
+.score-toast b { font-size: 13px; }
+.score-toast span { font-size: 11px; color: #c3ccd4; }
+.score-toast[data-tier="gold"] { --tier: #ffcf4a; }
+.score-toast[data-tier="green"] { --tier: #5fd38a; }
+.score-toast[data-tier="yellow"] { --tier: #ff9f45; }
+.score-toast[data-tier="red"] { --tier: #ff7468; }
+/* Sits above the touch controls where there is no room between them. */
+@media (pointer: coarse) and (max-width: 720px) { .score-toast { bottom: 148px; } }
 
 /* Map */
 .map-overlay {
