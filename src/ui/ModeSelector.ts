@@ -27,7 +27,9 @@ export class ModeSelector {
       <div class="mode-options"></div>
       <p class="mode-keys">
         <kbd>Q</kbd> / <kbd>E</kbd> turn signals &nbsp; <kbd>F</kbd> Drive / Reverse (when stopped)<br>
-        <kbd>R</kbd> rewind 5 seconds &nbsp; <kbd>C</kbd> camera &nbsp; <kbd>H</kbd> debug panel
+        <kbd>R</kbd> rewind 5 seconds &nbsp; <kbd>C</kbd> camera &nbsp; <kbd>H</kbd> debug panel<br>
+        <kbd>Z</kbd> / <kbd>X</kbd> look left / right &nbsp; <kbd>B</kbd> look back (with Z or X: blind spot)<br>
+        Drag to look around &nbsp; <kbd>V</kbd> lock outside view
       </p>`
     const options = panel.querySelector('.mode-options')!
     for (const { mode, title, detail } of MODES) {

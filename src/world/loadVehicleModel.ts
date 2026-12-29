@@ -10,6 +10,9 @@ export async function loadVehicleModel(config: VehicleConfig): Promise<THREE.Gro
     // Glass would otherwise cast a solid shadow.
     object.castShadow = !(object.material as THREE.Material).transparent
   })
+  // Easter egg: stays hidden until a Gold score unlocks it. Not every car has one.
+  const mascot = scene.getObjectByName('Dash_Mascot')
+  if (mascot) mascot.visible = false
   return scene
 }
 

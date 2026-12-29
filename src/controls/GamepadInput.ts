@@ -1,5 +1,5 @@
 import type { Action, EventBus } from '../events.ts'
-import type { DriveInput, InputSource } from './types.ts'
+import type { DriveInput, InputSource, LookInput } from './types.ts'
 
 type Pedal =
   | { kind: 'axis'; index: number; released: number; pressed: number }
@@ -12,6 +12,8 @@ interface WheelProfile {
   throttle: Pedal
   brake: Pedal
   buttons: Record<number, Action>
+  /** Stick that turns the view: [sideways, up-down] axis numbers. */
+  lookAxes?: [number, number]
 }
 
 /**
@@ -26,6 +28,7 @@ const PROFILES: WheelProfile[] = [
     throttle: { kind: 'button', index: 7 },
     brake: { kind: 'button', index: 6 },
     buttons: { 4: 'signalLeft', 5: 'signalRight', 0: 'toggleGear', 2: 'rewind', 3: 'toggleCamera' },
+    lookAxes: [2, 3],
   },
   {
     // Logitech layout, also used as the fallback for unknown wheels.
@@ -39,6 +42,8 @@ const PROFILES: WheelProfile[] = [
 ]
 
 const STEER_DEADZONE = 0.01
+// Look sticks rest less precisely than steering axes.
+const LOOK_DEADZONE = 0.15
 
 export function findGamepad(): Gamepad | null {
   // getGamepads is missing when the page is not in a secure context.
@@ -64,7 +69,7 @@ export class GamepadInput implements InputSource {
     this.bus = bus
   }
 
-  update(_dt: number, out: DriveInput): void {
+  update(_dt: number, out: DriveInput, look: LookInput): void {
     out.steer = 0
     out.throttle = 0
     out.brake = 0
@@ -84,6 +89,13 @@ export class GamepadInput implements InputSource {
     out.steer = Math.abs(steer) < STEER_DEADZONE ? 0 : Math.max(-1, Math.min(1, steer))
     out.throttle = this.readPedal(pad, profile.throttle)
     out.brake = this.readPedal(pad, profile.brake)
+    if (profile.lookAxes) {
+      const [x, y] = profile.lookAxes.map((axis) => pad.axes[axis] ?? 0)
+      if (Math.hypot(x, y) > LOOK_DEADZONE) {
+        look.stickX = x
+        look.stickY = y
+      }
+    }
 
     for (const [index, action] of Object.entries(profile.buttons)) {
       const i = Number(index)

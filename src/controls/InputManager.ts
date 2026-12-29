@@ -1,8 +1,9 @@
 import type { Action, EventBus } from '../events.ts'
 import { GamepadInput } from './GamepadInput.ts'
 import { KeyboardInput } from './KeyboardInput.ts'
+import { LookControls } from './LookControls.ts'
 import { TouchInput } from './TouchInput.ts'
-import type { ControlMode, DriveInput, InputSource } from './types.ts'
+import { clearLook, type ControlMode, type DriveInput, type InputSource, type LookInput } from './types.ts'
 
 /** Command keys work in every mode, so wheel drivers can still reach them. */
 const ACTION_KEYS: Record<string, Action> = {
@@ -10,6 +11,7 @@ const ACTION_KEYS: Record<string, Action> = {
   KeyE: 'signalRight',
   KeyR: 'rewind',
   KeyC: 'toggleCamera',
+  KeyV: 'toggleLookLock',
   KeyF: 'toggleGear',
   KeyH: 'toggleDebugHud',
 }
@@ -17,12 +19,18 @@ const ACTION_KEYS: Record<string, Action> = {
 /** Owns the single active input source; switching modes disposes of the previous one. */
 export class InputManager {
   readonly drive: DriveInput = { steer: 0, throttle: 0, brake: 0, analogSteer: false }
+  readonly look: LookInput = {
+    left: false, right: false, back: false, dragging: false, dragX: 0, dragY: 0, stickX: 0, stickY: 0,
+  }
   mode: ControlMode | null = null
+  private lookControls: LookControls | null = null
+  private view: HTMLElement
   private source: InputSource | null = null
   private touchParent: HTMLElement
   private bus: EventBus
 
-  constructor(touchParent: HTMLElement, bus: EventBus) {
+  constructor(touchParent: HTMLElement, view: HTMLElement, bus: EventBus) {
+    this.view = view
     this.touchParent = touchParent
     this.bus = bus
   }
@@ -30,10 +38,14 @@ export class InputManager {
   setMode(mode: ControlMode | null): void {
     this.source?.dispose()
     this.source = null
+    this.lookControls?.dispose()
+    this.lookControls = null
+    clearLook(this.look)
     window.removeEventListener('keydown', this.onActionKey)
     this.mode = mode
     if (!mode) return
 
+    this.lookControls = new LookControls(this.view)
     window.addEventListener('keydown', this.onActionKey)
     if (mode === 'keyboard') this.source = new KeyboardInput()
     else if (mode === 'touch') this.source = new TouchInput(this.touchParent, this.bus)
@@ -41,7 +53,8 @@ export class InputManager {
   }
 
   update(dt: number): void {
-    this.source?.update(dt, this.drive)
+    this.lookControls?.update(dt, this.look)
+    this.source?.update(dt, this.drive, this.look)
   }
 
   private onActionKey = (e: KeyboardEvent): void => {

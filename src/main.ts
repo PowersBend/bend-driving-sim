@@ -39,7 +39,7 @@ scene.add(sun, sun.target)
 
 const bus = new EventBus()
 const physics = new VehiclePhysics(DEFAULT_VEHICLE)
-const input = new InputManager(ui, bus)
+const input = new InputManager(ui, canvas, bus)
 const grid = new TestGrid(renderer.capabilities.getMaxAnisotropy())
 // The simple box SUV stands in until the real model arrives, and stays if it cannot load.
 let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICLE)
@@ -67,6 +67,7 @@ bus.on('action', (action) => {
   else if (action === 'signalRight') physics.toggleSignal('right')
   else if (action === 'toggleGear') physics.toggleGear()
   else if (action === 'toggleCamera') cameras.toggle()
+  else if (action === 'toggleLookLock') cameras.toggleLookLock()
   else if (action === 'rewind' && physics.rewind()) {
     Object.assign(previous, physics.state)
     cameras.snap(physics.state.heading)
@@ -109,7 +110,7 @@ function frame(now: number): void {
   for (const key of SMOOTHED) shown[key] = previous[key] + (s[key] - previous[key]) * alpha
 
   rig.update(shown, physics.signalLit)
-  cameras.update(shown, rig, dt)
+  cameras.update(shown, rig, input.look, dt)
   grid.update(shown.x, shown.z)
   sun.target.position.set(shown.x, 0, shown.z)
   sun.position.copy(sun.target.position).add(SUN_OFFSET)

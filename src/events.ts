@@ -7,6 +7,7 @@ export type Action =
   | 'signalRight'
   | 'rewind'
   | 'toggleCamera'
+  | 'toggleLookLock'
   | 'toggleGear'
   | 'toggleDebugHud'
 

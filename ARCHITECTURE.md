@@ -10,6 +10,7 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
 ```
 - Physics runs at a fixed 120 Hz. Rendering interpolates between the last two states, so handling does not depend on frame rate.
 - `DriveInput` is the same for every device: steer (-1 left to +1 right), throttle and brake (0 to 1), and whether steering is analog.
+- `LookInput` (look keys, pointer drag, gamepad stick) goes from `InputManager` to `CameraRig` through `main.ts`. `LookControls` runs beside whichever source is active and is disposed with it.
 - One-shot commands (signals, rewind, camera, gear, HUD) travel as `action` events, so keys, paddles and HUD buttons share one path.
 
 ## Modules
@@ -22,7 +23,7 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
 | `src/world/TestGrid.ts` | Stage 1, temporary | Asphalt test area with 50-ft markers |
 | `src/world/VehicleRig.ts` | Stage 1 | Animates any model that follows the mesh names; includes the placeholder SUV |
 | `src/world/loadVehicleModel.ts` | Stage 2 | Loads a car's `.glb` and frees replaced models |
-| `src/world/CameraRig.ts` | Stage 1 | Chase and cockpit cameras |
+| `src/world/CameraRig.ts` | Stage 2 | Chase and cockpit cameras with look-around |
 | `src/world/` streamer, sky-ring, Smart Bubble | Planned | See below |
 | `src/rules/` | Planned | Scoring and audio feedback |
 | `src/modes/` | Planned | Tutorial Planner, Guided GPS, Exam GPS, Free Drive, Ghost Instructor |
@@ -36,7 +37,7 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
   `blender --background --factory-startup --python-exit-code 1 --python scripts/build_nordic_cx90.py`
 - `src/main.ts` shows the placeholder SUV until the `.glb` loads, and keeps it if loading fails.
 - `Dash_GPS_Screen` is one 16:9 quad with its own material and 0-1 UVs. To draw on it, set a `CanvasTexture` with `flipY = false` and `colorSpace = SRGBColorSpace` as its map.
-- `Dash_Mascot` is optional, so code must handle it being absent. Leave it out with `INCLUDE_MASCOT = False` in the script.
+- `Dash_Mascot` is optional, so code must handle it being absent. `loadVehicleModel` hides it on load; a Gold score will unlock it later. Leave it out with `INCLUDE_MASCOT = False` in the script.
 
 ## Planned systems
 - **Tile streaming:** keep the 3x3 tiles around the car loaded from `public/tiles/`, and dispose of the rest.

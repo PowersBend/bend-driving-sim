@@ -10,8 +10,28 @@ export interface DriveInput {
   analogSteer: boolean
 }
 
+/** Where the driver wants to look. Separate from driving, and ignored by physics. */
+export interface LookInput {
+  left: boolean
+  right: boolean
+  back: boolean
+  /** True while a mouse button or finger is dragging the view. */
+  dragging: boolean
+  /** Pointer movement since the last update, in CSS pixels. */
+  dragX: number
+  dragY: number
+  /** Gamepad look stick, -1 to 1; positive is right and down. */
+  stickX: number
+  stickY: number
+}
+
+export function clearLook(look: LookInput): void {
+  look.left = look.right = look.back = look.dragging = false
+  look.dragX = look.dragY = look.stickX = look.stickY = 0
+}
+
 export interface InputSource {
-  update(dt: number, out: DriveInput): void
+  update(dt: number, out: DriveInput, look: LookInput): void
   /** Removes every listener and DOM node the source created. */
   dispose(): void
 }
