@@ -10,6 +10,7 @@ export type Action =
   | 'toggleLookLock'
   | 'toggleGear'
   | 'toggleDebugHud'
+  | 'toggleMap'
 
 export interface Telemetry {
   speedMph: number
@@ -22,11 +23,31 @@ export interface Telemetry {
   gamepadStatus: string
 }
 
+/** A spot on a road, facing its direction of travel. */
+export interface SpawnPoint {
+  x: number
+  y: number
+  z: number
+  heading: number
+}
+
+/** The map opening or closing, with where the car is on it. */
+export interface MapView {
+  open: boolean
+  x: number
+  z: number
+  heading: number
+}
+
 interface EventMap {
   action: Action
+  /** The driver picked a control mode. */
   modeSelected: ControlMode
-  modeSelectorOpened: undefined
+  /** The active control mode changed, by choice or by detection. */
+  modeChanged: ControlMode
   telemetry: Telemetry
+  mapChanged: MapView
+  spawnRequested: SpawnPoint
 }
 
 type Handler<K extends keyof EventMap> = (payload: EventMap[K]) => void
@@ -35,8 +56,10 @@ export class EventBus {
   private handlers: { [K in keyof EventMap]: Set<Handler<K>> } = {
     action: new Set(),
     modeSelected: new Set(),
-    modeSelectorOpened: new Set(),
+    modeChanged: new Set(),
     telemetry: new Set(),
+    mapChanged: new Set(),
+    spawnRequested: new Set(),
   }
 
   on<K extends keyof EventMap>(event: K, handler: Handler<K>): void {

@@ -23,7 +23,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for data flow and the roadmap.
 | `src/world/` | 3x3 chunk tile streamer (`public/tiles/`), Cascades horizon sky-ring, Smart Bubble traffic/pedestrians, vehicle visuals, cameras | Decide scoring or read input devices |
 | `src/rules/` | 4-tier Oregon DMV scoring, Web Audio/TTS feedback | Render UI |
 | `src/modes/` | Sketch-to-Spline Tutorial Planner (3/4 top-down), Guided GPS, Exam GPS, Free Drive, live rule-obeying Ghost Instructor | Duplicate physics or scoring |
-| `src/ui/` | Event-driven 3-layer minimal HUD | Cover 15% or more of the screen, or block the center windshield |
+| `src/ui/` | Event-driven 3-layer minimal HUD | Cover 15% or more of the screen, or block the center windshield (user-opened overlays that pause driving, such as the city map, are exempt) |
 
 - Modules communicate through the typed bus in `src/events.ts`; `src/main.ts` does the wiring.
 - Vehicles are data-driven. Add a car by adding a `VehicleConfig` in `src/physics/vehicles.ts`, never by branching in physics.

@@ -1,14 +1,18 @@
 import * as THREE from 'three'
 import './style.css'
+import { autoDetectMode } from './controls/detectMode.ts'
 import { describeGamepad } from './controls/GamepadInput.ts'
 import { InputManager } from './controls/InputManager.ts'
-import { EventBus } from './events.ts'
+import type { ControlMode } from './controls/types.ts'
+import { EventBus, type SpawnPoint } from './events.ts'
 import { PHYSICS_DT, VehiclePhysics, type VehicleState } from './physics/VehiclePhysics.ts'
 import { DEFAULT_VEHICLE } from './physics/vehicles.ts'
 import { DebugHud } from './ui/DebugHud.ts'
 import { ModeSelector } from './ui/ModeSelector.ts'
 import { RewindButton } from './ui/RewindButton.ts'
+import { CityMap } from './ui/CityMap.ts'
 import { CameraRig } from './world/CameraRig.ts'
+import { loadCityMap } from './world/cityMap.ts'
 import { disposeModel, loadVehicleModel } from './world/loadVehicleModel.ts'
 import { createPlaceholderModel } from './world/placeholderModel.ts'
 import { HorizonRing } from './world/HorizonRing.ts'
@@ -74,18 +78,43 @@ const pose: GroundPose = { y: 0, slope: 0, bank: 0 }
 tiles.start()
   .then(({ spawn }) => {
     const [x, y, z] = spawn.position
-    physics.placeAt(x, y, z, spawn.heading)
-    Object.assign(previous, physics.state)
-    cameras.snap(spawn.heading)
+    spawnAt({ x, y, z, heading: spawn.heading })
   })
   .catch((error: unknown) => console.error('The Bend map did not load. Run scripts/bake_bend_tiles.py.', error))
 
-bus.on('modeSelected', (mode) => input.setMode(mode))
-bus.on('modeSelectorOpened', () => input.setMode(null))
+let mapOpen = false
+
+function setMapOpen(open: boolean): void {
+  mapOpen = open
+  const { x, z, heading } = physics.state
+  bus.emit('mapChanged', { open, x, z, heading })
+}
+
+/** Puts the car at rest somewhere new, with the camera and ground pose already there. */
+function spawnAt({ x, y, z, heading }: SpawnPoint): void {
+  physics.placeAt(x, y, z, heading)
+  Object.assign(previous, physics.state)
+  Object.assign(pose, { y, slope: 0, bank: 0 })
+  accumulator = 0
+  cameras.snap(heading)
+}
+
+bus.on('spawnRequested', (spawn) => {
+  spawnAt(spawn)
+  setMapOpen(false)
+})
+
+function applyMode(mode: ControlMode): void {
+  // Remounting the same source would drop whatever is being held.
+  if (mode === input.mode) return
+  input.setMode(mode)
+  bus.emit('modeChanged', mode)
+}
 bus.on('action', (action) => {
-  // Driving is paused while the control selector is open.
-  if (!input.mode) return
-  if (action === 'signalLeft') physics.toggleSignal('left')
+  if (action === 'toggleMap') setMapOpen(!mapOpen)
+  // The map also pauses driving.
+  else if (mapOpen) return
+  else if (action === 'signalLeft') physics.toggleSignal('left')
   else if (action === 'signalRight') physics.toggleSignal('right')
   else if (action === 'toggleGear') physics.toggleGear()
   else if (action === 'toggleCamera') cameras.toggle()
@@ -96,8 +125,18 @@ bus.on('action', (action) => {
   }
 })
 new DebugHud(ui, bus)
-new RewindButton(ui, bus)
-new ModeSelector(ui, bus)
+const toolbar = document.createElement('div')
+toolbar.className = 'hud-toolbar'
+ui.append(toolbar)
+new ModeSelector(toolbar, bus)
+new CityMap(toolbar, ui, bus, loadCityMap)
+new RewindButton(toolbar, bus)
+// Choosing a mode by hand ends auto-detection until the page is reloaded.
+const stopAutoDetect = autoDetectMode(applyMode)
+bus.on('modeSelected', (mode) => {
+  stopAutoDetect()
+  applyMode(mode)
+})
 
 function resize(): void {
   renderer.setSize(innerWidth, innerHeight, false)
@@ -147,9 +186,11 @@ function frame(now: number): void {
   // Clamping keeps a background tab from fast-forwarding the car when it returns.
   const dt = Math.min(MAX_FRAME_TIME, Math.max(0, (now - lastTime) / 1000))
   lastTime = now
+  // The map covers the view, so leave the last frame up and draw nothing.
+  if (mapOpen) return
 
   // Wait for the road under the car, both at startup and if loading falls behind.
-  if (input.mode && tiles.ready(physics.state.x, physics.state.z)) {
+  if (tiles.ready(physics.state.x, physics.state.z)) {
     input.update(dt)
     accumulator += dt
     while (accumulator >= PHYSICS_DT) {

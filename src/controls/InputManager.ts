@@ -14,6 +14,7 @@ const ACTION_KEYS: Record<string, Action> = {
   KeyV: 'toggleLookLock',
   KeyF: 'toggleGear',
   KeyH: 'toggleDebugHud',
+  KeyM: 'toggleMap',
 }
 
 /** Owns the single active input source; switching modes disposes of the previous one. */

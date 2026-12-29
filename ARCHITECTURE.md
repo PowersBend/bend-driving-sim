@@ -11,7 +11,8 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
 - Physics runs at a fixed 120 Hz. Rendering interpolates between the last two states, so handling does not depend on frame rate.
 - `DriveInput` is the same for every device: steer (-1 left to +1 right), throttle and brake (0 to 1), and whether steering is analog.
 - `LookInput` (look keys, pointer drag, D-pad, gamepad stick) goes from `InputManager` to `CameraRig` through `main.ts`. `LookControls` runs beside whichever source is active and is disposed with it. In touch mode, look drags must start in the top 60% of the view. D-pad layouts live in the `GamepadInput` profiles.
-- One-shot commands (signals, rewind, camera, gear, HUD) travel as `action` events, so keys, paddles and HUD buttons share one path.
+- The control mode is detected, not asked for: a connected wheel or gamepad, else touch on a coarse pointer, else keyboard (`controls/detectMode.ts`). It follows a pad being plugged in or out until the driver picks a mode in the Controls panel. `main.ts` emits `modeChanged`.
+- One-shot commands (signals, rewind, camera, gear, HUD, map) travel as `action` events, so keys, paddles and HUD buttons share one path.
 
 ## Modules
 | Path | Status | Responsibility |
@@ -24,13 +25,20 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
 | `src/world/TileStreamer.ts` | Stage 3 | Loads the 3x3 tiles around the car; answers ground-height queries |
 | `src/world/HorizonRing.ts` | Stage 3 | Sky dome and Cascades skyline that follow the camera |
 | `src/world/navTypes.ts` | Stage 3 | Types for the tile nav files |
+| `src/world/cityMap.ts` | Stage 3 | Whole-city roads and landmarks for the map, and click-to-road spawn picking |
 | `src/world/VehicleRig.ts` | Stage 1 | Animates any model that follows the mesh names; includes the placeholder SUV |
 | `src/world/loadVehicleModel.ts` | Stage 2 | Loads a car's `.glb` and frees replaced models |
 | `src/world/CameraRig.ts` | Stage 2 | Chase and cockpit cameras with look-around; head turns follow a smooth spring |
 | `src/world/` Smart Bubble | Planned | See below |
 | `src/rules/` | Planned | Scoring and audio feedback |
 | `src/modes/` | Planned | Tutorial Planner, Guided GPS, Exam GPS, Free Drive, Ghost Instructor |
-| `src/ui/` | Stage 1 (partial) | Mode selector, debug HUD, rewind button |
+| `src/ui/` | Stage 1 (partial) | Controls panel, debug HUD, rewind button, city map (`CityMap.ts`) |
+
+## City map
+- `M` or the Map button opens it. Driving pauses and nothing is rendered behind it. It is a user-opened overlay, so the HUD coverage limit does not apply.
+- It loads every tile's nav file on first opening. `main.ts` passes the loader to `ui/CityMap.ts`, which imports only types from `world/`.
+- Clicking near a road emits `spawnRequested`. The car takes the nearest lane's direction of travel, so the side of a two-way street picks the direction.
+- Landmarks are world coordinates in `cityMap.ts`.
 
 ## Vehicle model contract
 Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:

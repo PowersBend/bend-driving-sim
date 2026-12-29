@@ -43,14 +43,54 @@ html, body {
 .debug-hud dd { margin: 0; overflow-wrap: anywhere; }
 .debug-hud dd.lit { color: var(--amber); font-weight: 700; }
 
+.hud-toolbar {
+  position: absolute; top: 10px; right: 10px;
+  display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px;
+  /* Leaves room for the debug panel; narrow screens wrap the buttons. */
+  max-width: calc(100% - min(250px, 46vw) - 30px);
+}
 .hud-button {
-  position: absolute; right: 10px;
   min-height: 40px; padding: 0 14px;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
   font-size: 13px;
 }
-.rewind-button { top: 10px; }
-.controls-button { top: 58px; }
+.controls-panel {
+  position: absolute; top: calc(100% + 8px); right: 0;
+  display: grid; gap: 6px; padding: 8px;
+  width: min(260px, calc(100vw - 20px));
+  /* Stops short of the touch pedals. */
+  max-height: calc(100vh - 250px); overflow: auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  pointer-events: auto;
+}
+.mode-option {
+  display: grid; gap: 2px; width: 100%; padding: 7px 10px; text-align: left;
+  background: #202a33; border: 1px solid var(--line); border-radius: 8px;
+}
+.mode-option:hover { background: #2c3944; }
+.mode-option[aria-pressed="true"] { border-color: var(--amber); }
+.mode-option strong { font-size: 13px; }
+.mode-option span, .mode-keys { font-size: 11px; color: #c3ccd4; }
+.mode-keys { margin: 2px 0 0; line-height: 1.8; }
+kbd { padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+
+/* Map */
+.map-overlay {
+  position: fixed; inset: 0; z-index: 10;
+  display: flex; flex-direction: column; gap: 8px; padding: 10px;
+  background: rgb(12 16 20 / 92%); pointer-events: auto;
+}
+.map-bar { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.map-bar p { flex: 1; margin: 0; }
+.map-bar button {
+  min-width: 40px; min-height: 40px; padding: 0 12px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+}
+.map-canvas {
+  flex: 1; min-height: 0; width: 100%; margin-bottom: 12px;
+  border-radius: 8px; background: #1b232b; touch-action: none; cursor: grab;
+}
+.map-canvas.dragging { cursor: grabbing; }
 
 /* Required by the OpenStreetMap license */
 .map-credit {
@@ -73,22 +113,3 @@ html, body {
 .touch-hold { width: 74px; height: 74px; font-size: 17px; }
 .touch-action { width: 74px; height: 42px; font-size: 15px; }
 #ui .touch-hold.pressed { background: rgb(255 166 43 / 75%); color: #14181c; }
-
-/* Startup overlay */
-.mode-overlay {
-  position: fixed; inset: 0; z-index: 10;
-  display: grid; place-items: center; overflow: auto; padding: 16px;
-  background: rgb(12 16 20 / 72%); pointer-events: auto;
-}
-.mode-panel { width: min(460px, 100%); }
-.mode-panel h1 { margin: 0 0 16px; font-size: 26px; }
-.mode-options { display: grid; gap: 10px; }
-.mode-option {
-  display: grid; gap: 3px; width: 100%; padding: 14px 16px; text-align: left;
-  background: #202a33; border: 1px solid var(--line); border-radius: 10px;
-}
-.mode-option:hover { background: #2c3944; }
-.mode-option strong { font-size: 17px; }
-.mode-option span, .mode-keys { font-size: 14px; color: #c3ccd4; }
-.mode-keys { margin: 16px 0 0; line-height: 1.9; }
-kbd { padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; font: inherit; }

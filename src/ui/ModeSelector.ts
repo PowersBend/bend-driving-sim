@@ -2,73 +2,78 @@ import type { ControlMode } from '../controls/types.ts'
 import type { EventBus } from '../events.ts'
 
 const MODES: { mode: ControlMode; title: string; detail: string }[] = [
-  { mode: 'keyboard', title: 'PC Keyboard', detail: 'W / S gas and brake, A / D steer (or arrow keys)' },
+  { mode: 'keyboard', title: 'PC Keyboard', detail: 'W / S gas and brake, A / D steer, or arrows' },
   { mode: 'touch', title: 'Mobile Touch', detail: 'On-screen steering buttons and pedals' },
-  { mode: 'wheel', title: 'USB Steering Wheel / Pedals', detail: 'Plug it in, then press any wheel button' },
+  { mode: 'wheel', title: 'USB Wheel / Gamepad', detail: 'Plug it in, then press any button' },
 ]
 
-/** Startup overlay for choosing controls, plus the button that brings it back. */
+/** The Controls button and its small panel: control modes and the key legend. Driving continues while it is open. */
 export class ModeSelector {
-  private overlay = document.createElement('div')
-  private reopen = document.createElement('button')
-  private bus: EventBus
+  private button = document.createElement('button')
+  private panel = document.createElement('div')
+  private options = new Map<ControlMode, HTMLButtonElement>()
 
-  constructor(parent: HTMLElement, bus: EventBus) {
-    this.bus = bus
-    this.overlay.className = 'mode-overlay'
-    this.overlay.setAttribute('role', 'dialog')
-    this.overlay.setAttribute('aria-modal', 'true')
-    this.overlay.setAttribute('aria-labelledby', 'mode-title')
+  constructor(toolbar: HTMLElement, bus: EventBus) {
+    this.button.type = 'button'
+    this.button.className = 'hud-button'
+    this.button.textContent = 'Controls'
+    this.button.setAttribute('aria-controls', 'controls-panel')
+    this.button.addEventListener('click', () => {
+      this.button.blur()
+      this.setOpen(Boolean(this.panel.hidden))
+    })
 
-    const panel = document.createElement('div')
-    panel.className = 'mode-panel'
-    panel.innerHTML = `
-      <h1 id="mode-title">How are you driving?</h1>
-      <div class="mode-options"></div>
-      <p class="mode-keys">
-        <kbd>Q</kbd> / <kbd>E</kbd> turn signals &nbsp; <kbd>F</kbd> Drive / Reverse (when stopped)<br>
-        <kbd>R</kbd> rewind 5 seconds &nbsp; <kbd>C</kbd> camera &nbsp; <kbd>H</kbd> debug panel<br>
-        <kbd>Z</kbd> / <kbd>X</kbd> look left / right &nbsp; <kbd>B</kbd> look back (with Z or X: blind spot)<br>
-        Drag to look around (touch: upper screen) &nbsp; <kbd>V</kbd> lock outside view<br>
-        Wheel or gamepad: D-pad looks left, right and back
-      </p>`
-    const options = panel.querySelector('.mode-options')!
+    this.panel.id = 'controls-panel'
+    this.panel.className = 'controls-panel'
+    this.panel.setAttribute('role', 'dialog')
+    this.panel.setAttribute('aria-label', 'Controls')
     for (const { mode, title, detail } of MODES) {
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.className = 'mode-option'
-      button.dataset.mode = mode
+      const option = document.createElement('button')
+      option.type = 'button'
+      option.className = 'mode-option'
       const strong = document.createElement('strong')
       strong.textContent = title
       const span = document.createElement('span')
       span.textContent = detail
-      button.append(strong, span)
-      button.addEventListener('click', () => this.choose(mode))
-      options.append(button)
+      option.append(strong, span)
+      option.addEventListener('click', () => {
+        option.blur()
+        this.setOpen(false)
+        bus.emit('modeSelected', mode)
+      })
+      this.options.set(mode, option)
+      this.panel.append(option)
     }
-    this.overlay.append(panel)
+    const legend = document.createElement('p')
+    legend.className = 'mode-keys'
+    legend.innerHTML = `
+      <kbd>Q</kbd> / <kbd>E</kbd> turn signals<br>
+      <kbd>F</kbd> Drive / Reverse (when stopped)<br>
+      <kbd>R</kbd> rewind 5 seconds &nbsp; <kbd>M</kbd> map<br>
+      <kbd>C</kbd> camera &nbsp; <kbd>H</kbd> debug panel<br>
+      <kbd>Z</kbd> / <kbd>X</kbd> look left / right<br>
+      <kbd>B</kbd> look back (with Z or X: blind spot)<br>
+      Drag to look around (touch: upper screen)<br>
+      <kbd>V</kbd> lock outside view<br>
+      Wheel or gamepad: D-pad looks around`
+    this.panel.append(legend)
+    toolbar.append(this.button, this.panel)
+    this.setOpen(false)
 
-    this.reopen.type = 'button'
-    this.reopen.className = 'hud-button controls-button'
-    this.reopen.textContent = 'Controls'
-    this.reopen.addEventListener('click', () => {
-      this.open()
-      bus.emit('modeSelectorOpened', undefined)
+    bus.on('modeChanged', (mode) => {
+      for (const [id, option] of this.options) option.setAttribute('aria-pressed', String(id === mode))
     })
-    parent.append(this.overlay, this.reopen)
-    this.open()
+    bus.on('mapChanged', () => this.setOpen(false))
   }
 
-  private open(): void {
-    this.overlay.hidden = false
-    this.reopen.hidden = true
-    const suggested: ControlMode = matchMedia('(pointer: coarse)').matches ? 'touch' : 'keyboard'
-    this.overlay.querySelector<HTMLButtonElement>(`[data-mode="${suggested}"]`)?.focus()
+  private setOpen(open: boolean): void {
+    this.panel.hidden = !open
+    this.button.setAttribute('aria-expanded', String(open))
+    if (open) window.addEventListener('keydown', this.onKeyDown)
+    else window.removeEventListener('keydown', this.onKeyDown)
   }
 
-  private choose(mode: ControlMode): void {
-    this.overlay.hidden = true
-    this.reopen.hidden = false
-    this.bus.emit('modeSelected', mode)
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (e.code === 'Escape') this.setOpen(false)
   }
 }

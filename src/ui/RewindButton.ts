@@ -4,7 +4,7 @@ export class RewindButton {
   constructor(parent: HTMLElement, bus: EventBus) {
     const button = document.createElement('button')
     button.type = 'button'
-    button.className = 'hud-button rewind-button'
+    button.className = 'hud-button'
     button.textContent = '⟲ Rewind 5s'
     button.addEventListener('click', () => {
       bus.emit('action', 'rewind')

@@ -16,7 +16,7 @@ export interface VehicleConfig {
   turningCircle: number
   /** Steering-wheel degrees per road-wheel degree. */
   steeringRatio: number
-  /** Road-wheel speed (rad/s) for button steering, and for its return to center. */
+  /** Road-wheel speed (rad/s) for button steering, and for its return to center, at city speeds. */
   steerRate: number
   steerReturnRate: number
   /** Extra steering needed as speed rises (s²/m); higher means more understeer. */
@@ -55,8 +55,8 @@ export const NORDIC_CX90: VehicleConfig = {
   mass: 2150,
   turningCircle: 12,
   steeringRatio: 16,
-  steerRate: 36 * deg,
-  steerReturnRate: 54 * deg,
+  steerRate: 80 * deg,
+  steerReturnRate: 110 * deg,
   understeer: 0.0035,
   maxLateralAccel: 7.4,
   maxDriveForce: 8200,

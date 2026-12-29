@@ -43,8 +43,14 @@ const BRAKE_LAG = 0.12
 const YAW_LAG = 0.15
 const BODY_FREQUENCY = 2 * Math.PI * 1.4
 const BODY_DAMPING = 0.5
-/** Button steering stays below this lateral acceleration so a held key cannot throw the car. */
-const COMFORT_LATERAL_ACCEL = 3.5
+/**
+ * Button steering stays below a lateral acceleration so a held key cannot throw the car:
+ * brisk in town, easing off smoothly between the two speeds below for stability.
+ */
+const CITY_LATERAL_ACCEL = 4.5
+const FAST_LATERAL_ACCEL = 2.5
+const CITY_SPEED = 30 * 0.44704
+const FAST_SPEED = 55 * 0.44704
 const ANALOG_STEER_RATE = 240 * DEG
 const SHIFT_MAX_SPEED = 0.3
 const SIGNAL_ARM_ANGLE = 6 * DEG
@@ -53,6 +59,10 @@ const SIGNAL_PERIOD = 0.7
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
 const approach = (v: number, target: number, step: number) => v + clamp(target - v, -step, step)
+const smoothstep = (lo: number, hi: number, v: number) => {
+  const t = clamp((v - lo) / (hi - lo), 0, 1)
+  return t * t * (3 - 2 * t)
+}
 const lag = (v: number, target: number, tau: number, dt: number) =>
   tau < 1e-4 ? target : v + (target - v) * (1 - Math.exp(-dt / tau))
 
@@ -120,11 +130,13 @@ export class VehiclePhysics {
       return
     }
     const v2 = s.speed ** 2
-    const comfort = (COMFORT_LATERAL_ACCEL * (c.wheelbase + c.understeer * v2)) / Math.max(v2, 0.01)
+    const fast = smoothstep(CITY_SPEED, FAST_SPEED, Math.abs(s.speed))
+    const accel = CITY_LATERAL_ACCEL + (FAST_LATERAL_ACCEL - CITY_LATERAL_ACCEL) * fast
+    const comfort = (accel * (c.wheelbase + c.understeer * v2)) / Math.max(v2, 0.01)
     const limit = Math.min(this.maxSteerAngle, Math.atan(comfort))
     const target = input.steer * limit
-    // Slower hands at speed; the wheel centers itself when the button is released.
-    const scale = clamp(limit / this.maxSteerAngle, 0.25, 1)
+    // Full rate in town, slower hands at speed. The wheel centers itself when the button is released.
+    const scale = 1 + (clamp(limit / this.maxSteerAngle, 0.25, 1) - 1) * fast
     const returning = target === 0 || target * s.steerAngle < 0 || Math.abs(target) < Math.abs(s.steerAngle)
     s.steerAngle = approach(s.steerAngle, target, (returning ? c.steerReturnRate : c.steerRate) * scale * dt)
   }
