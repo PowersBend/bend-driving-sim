@@ -48,7 +48,7 @@ export const NORDIC_CX90: VehicleConfig = {
   modelPath: 'models/nordic_cx90.glb',
   length: 4.8,
   width: 1.9,
-  height: 1.78,
+  height: 1.82,
   wheelbase: 2.86,
   track: 1.63,
   wheelRadius: 0.365,
@@ -68,7 +68,7 @@ export const NORDIC_CX90: VehicleConfig = {
   maxReverseSpeed: 9,
   pitchPerG: 4 * deg,
   rollPerG: 5.5 * deg,
-  driverEye: [0.38, 1.46, 0.12],
+  driverEye: [0.38, 1.52, 0.12],
 }
 
 export const VEHICLES: Record<string, VehicleConfig> = {

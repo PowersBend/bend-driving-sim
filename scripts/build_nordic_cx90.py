@@ -11,7 +11,8 @@ Coordinates: geometry below is written as (x, f, z) = (car's left, forward, up),
 "+Y Up" option then gives Three.js +Z forward, Y up, and the car's left on +X.
 
 Dimensions must match src/physics/vehicles.ts. Mesh names and pivots follow CLAUDE.md
-and ARCHITECTURE.md. No logos, emblems or lettering may be added to this model.
+and ARCHITECTURE.md. No logos, emblems or brand names may be added to this model; its
+only lettering is the "STUDENT DRIVER" decal.
 """
 
 import math
@@ -19,24 +20,29 @@ from pathlib import Path
 
 import bmesh
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 
 # --------------------------------------------------------------------------- settings
 
-LENGTH, WIDTH, HEIGHT = 4.8, 1.9, 1.78  # Width excludes the door mirrors.
+LENGTH, WIDTH, HEIGHT = 4.8, 1.9, 1.82  # Width excludes the door mirrors.
 WHEELBASE, TRACK = 2.86, 1.63
 WHEEL_RADIUS, WHEEL_WIDTH = 0.365, 0.235
-STEERING_PIVOT = (0.38, 0.60, 1.06)
+CABIN_LIFT = 0.06  # Cabin fittings are written for a 1.06 m window line, then raised by this much.
+STEERING_PIVOT = (0.38, 0.60, 1.06 + CABIN_LIFT)
 STEERING_TILT = 0.42  # Radians the column leans from horizontal.
 STEERING_RADIUS = 0.19
 MAX_TRIANGLES = 15_000
-DRIVER_EYE = (0.38, 0.12, 1.46)
+DRIVER_EYE = (0.38, 0.12, 1.46 + CABIN_LIFT)
 
 INCLUDE_MASCOT = True  # Easter egg beside the GPS screen; set False to leave it out.
-GPS_CENTER = (0.0, 0.862, 1.166)
+GPS_CENTER = (0.0, 0.862, 1.166 + CABIN_LIFT)
 GPS_SIZE = (0.224, 0.126)  # 16:9
 GPS_TILT = -0.12  # Radians; negative leans the top toward the windshield.
-MASCOT_BASE = (0.176, 0.815, 1.082)
+MASCOT_BASE = (0.176, 0.815, 1.082 + CABIN_LIFT)
+DECAL_TEXT = "STUDENT DRIVER"
+DECAL_SPAN = (-1.43, -1.67)  # Front and rear edges, on the left rear quarter panel.
+DECAL_Z = (0.945, 1.025)
 SHARP_ANGLE = math.radians(32)
 
 COLLECTION = "Nordic_CX90"
@@ -47,6 +53,7 @@ OBJECT_NAMES = [
 ]
 # Parented to Cockpit_Interior, so they lean with the car.
 CHILD_NAMES = ["Dash_GPS_Screen"] + (["Dash_Mascot"] if INCLUDE_MASCOT else [])
+DECAL_NAME = "Decal_Student_Driver"  # Parented to Car_Body.
 
 # name: (sRGB hex, metallic, roughness, alpha, double-sided)
 MATERIALS = {
@@ -64,9 +71,10 @@ MATERIALS = {
     "Plate_Blank": (0xC6C9CB, 0.0, 0.6, 1.0, False),
     "Tire": (0x18181A, 0.0, 0.92, 1.0, False),
     "Alloy": (0xB4B8BD, 0.50, 0.32, 1.0, False),
+    "Decal_Yellow": (0xFFFFFF, 0.0, 0.5, 1.0, False),
     "Interior_Black": (0x111112, 0.0, 1.0, 1.0, True),
     "Interior_Charcoal": (0x232427, 0.0, 0.92, 1.0, True),
-    "Seat": (0x1C1C1F, 0.0, 0.85, 1.0, False),
+    "Seat": (0xC2AB86, 0.0, 0.8, 1.0, False),
     "Interior_Accent": (0x6B6E72, 0.4, 0.5, 1.0, False),
     "Screen": (0x0A1014, 0.0, 0.25, 1.0, False),
     "GPS_Screen": (0x0A1014, 0.0, 0.35, 1.0, False),
@@ -146,6 +154,7 @@ class MeshBuilder:
 
     def __init__(self, name):
         self.name = name
+        self.lift = 0.0  # Raises the parts added while it is set.
         self.bm = bmesh.new()
         self.materials = []
 
@@ -166,7 +175,7 @@ class MeshBuilder:
     def _add(self, part, material, flip, away_from):
         points, faces = part
         bm = bmesh.new()
-        verts = [bm.verts.new(to_blender((p[0] * flip, p[1], p[2]))) for p in points]
+        verts = [bm.verts.new(to_blender((p[0] * flip, p[1], p[2] + self.lift))) for p in points]
         for i, face in enumerate(faces):
             made = bm.faces.new([verts[v] for v in face])
             made.material_index = self.slot(material if isinstance(material, str) else material[i])
@@ -174,7 +183,7 @@ class MeshBuilder:
         bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=1e-6)
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
         if away_from is not None:
-            ref = to_blender((away_from[0] * flip, away_from[1], away_from[2]))
+            ref = to_blender((away_from[0] * flip, away_from[1], away_from[2] + self.lift))
             facing = sum(f.normal.dot(f.calc_center_median() - ref) * f.calc_area() for f in bm.faces)
             if facing < 0:
                 bmesh.ops.reverse_faces(bm, faces=bm.faces)
@@ -307,22 +316,23 @@ def ball(center, radii, segments=8, rings=5):
 # --------------------------------------------------------------------------- body surface
 # The lower body is a loft: one plan-view outline, pushed in or out by a height profile.
 
-SILL_Z, MID_Z, BELT_Z = 0.30, 0.84, 1.06
-ARCH_RADIUS = 0.42
+SILL_Z, MID_Z = 0.33, 0.90
+ARCH_RADIUS = 0.435
 AXLES = (WHEELBASE / 2, -WHEELBASE / 2)
 TIP = LENGTH / 2 - 0.005  # Leaves room for trim that sits on the bumpers.
 
 _drop = math.asin((WHEEL_RADIUS - SILL_Z) / ARCH_RADIUS)
 ARCH_ANGLES = [lerp(-_drop, math.pi + _drop, i / 12) for i in range(13)]
 
-_SIDE_PLAN = [(-2.02, 0.930), (-1.7, 0.940), (-1.0, 0.947), (1.0, 0.947), (1.5, 0.940), (1.85, 0.925), (2.03, 0.900)]
-_FRONT = [(0, TIP), (0.2, 2.390), (0.4, 2.375), (0.56, 2.350), (0.69, 2.305), (0.79, 2.240), (0.86, 2.150), (0.90, 2.03)]
+_SIDE_PLAN = [(-2.02, 0.930), (-1.7, 0.940), (-1.0, 0.947), (1.0, 0.947), (1.5, 0.941),
+              (1.62, 0.9385), (1.74, 0.932), (1.85, 0.9195), (1.925, 0.900)]
+_FRONT = [(0, TIP), (0.2, 2.385), (0.4, 2.350), (0.56, 2.292), (0.69, 2.212), (0.79, 2.118), (0.86, 2.015), (0.90, 1.925)]
 _REAR = [(0.915, -2.11), (0.88, -2.20), (0.82, -2.28), (0.72, -2.335), (0.58, -2.368), (0.3, -2.390), (0, -TIP)]
 _stations = [AXLES[0] + ARCH_RADIUS * math.cos(a) for a in ARCH_ANGLES]
 _stations += [0.5, 0.0, -0.5]
 _stations += [AXLES[1] + ARCH_RADIUS * math.cos(a) for a in ARCH_ANGLES] + [-2.0]
 OUTLINE = _FRONT + [(table(_SIDE_PLAN, f), f) for f in _stations] + _REAR
-HOOD_COLUMNS = len(_FRONT) + len(ARCH_ANGLES)
+HOOD_COLUMNS = len(_FRONT) + len(ARCH_ANGLES) - 3  # Stops at the base of the windshield.
 
 ARC = [0.0]
 for _a, _b in zip(OUTLINE, OUTLINE[1:]):
@@ -340,19 +350,25 @@ def _outline_normal(i):
 NORMALS = [_outline_normal(i) for i in range(len(OUTLINE))]
 
 # Offsets by height. Keys up to MID_Z are meters; keys 1..2 run from MID_Z to the top edge.
-_SIDE_PROFILE = [(0.30, -0.055), (0.42, -0.018), (0.56, -0.004), (0.84, -0.024), (1, -0.024),
-                 (1.35, 0.0), (1.5, -0.008), (1.72, -0.056), (2, -0.062)]
-_FRONT_PROFILE = [(0.30, -0.070), (0.44, -0.006), (0.55, 0.0), (0.66, -0.004), (0.70, -0.050),
-                  (0.84, -0.058), (1, -0.058), (1.35, -0.066), (1.5, -0.070), (1.72, -0.085), (2, -0.120)]
-_REAR_PROFILE = [(0.30, -0.060), (0.44, -0.006), (0.55, 0.0), (0.66, -0.004), (0.70, -0.050),
-                 (0.84, -0.055), (1, -0.055), (1.35, -0.060), (1.5, -0.062), (1.72, -0.068), (2, -0.075)]
-LOWER_ROWS = [0.30, 0.44, 0.55, 0.66, 0.70, 0.84]
+_SIDE_PROFILE = [(0.33, -0.055), (0.46, -0.018), (0.60, -0.004), (0.90, -0.024), (1, -0.024),
+                 (1.35, 0.0), (1.5, -0.006), (1.72, -0.040), (2, -0.056)]
+# The nose leans back steadily from the bumper to the hood.
+_FRONT_PROFILE = [(0.33, -0.060), (0.48, -0.006), (0.59, 0.0), (0.70, -0.004), (0.745, -0.032),
+                  (0.90, -0.063), (1, -0.063), (1.35, -0.072), (1.5, -0.077), (1.72, -0.094), (2, -0.135)]
+_REAR_PROFILE = [(0.33, -0.060), (0.48, -0.006), (0.59, 0.0), (0.70, -0.004), (0.745, -0.050),
+                 (0.90, -0.055), (1, -0.055), (1.35, -0.060), (1.5, -0.062), (1.72, -0.068), (2, -0.075)]
+LOWER_ROWS = [0.33, 0.48, 0.59, 0.70, 0.745, 0.90]
 UPPER_ROWS = [1.35, 1.5, 1.72, 2.0]
 
 
+def belt_z(f):
+    """Bottom edge of the side windows, rising gently toward the rear."""
+    return 1.12 + 0.035 * max(0.0, min(1.0, (1.0 - f) / 3.1))
+
+
 def top_z(f):
-    """Height of the body's top edge: level along the doors, falling toward the nose."""
-    return BELT_Z - 0.12 * max(0.0, (f - 1.0) / 1.4) ** 1.4
+    """Height of the body's top edge: the window line, then falling slightly toward the nose."""
+    return belt_z(f) - 0.10 * max(0.0, (f - 1.0) / 1.4) ** 1.7
 
 
 def surface(s, z, lift=0.0):
@@ -412,6 +428,26 @@ def patch(s0, s1, z0, z1, lift=0.012, depth=0.03, slant=0.0):
     return points, faces
 
 
+LAMP_INNER, LAMP_OUTER, LAMP_LOW = 0.470, 1.955, 0.768  # Headlight ends: x at the nose, f at the side.
+
+
+def lamp_top(s):
+    """Curved top edge of the headlight, highest above the main lamp."""
+    return table([(s_front(LAMP_INNER), 0.905), (s_front(0.56), 0.950), (s_front(0.69), 0.990),
+                  (s_front(0.79), 1.000), (s_front(0.86), 0.980), (s_side(LAMP_OUTER), 0.925)], s)
+
+
+def lamp(builder, x, z, radius, lift, height, material, radius_b):
+    """A round lamp lying flat against the curved nose."""
+    s, e = s_front(x), 0.02
+    across = Vector(surface(s + e, z)) - Vector(surface(s - e, z))
+    up = Vector(surface(s, z + e)) - Vector(surface(s, z - e))
+    out = across.cross(up).normalized()
+    out = out if out.y > 0 else -out
+    p = Vector(surface(s, z, lift))
+    builder.add(rod(p - out * 0.03, p + out * height, radius, 14, radius_b), material, mirror=True)
+
+
 def strip(z0, z1, start, end, lift=0.004):
     return patch(s_side(start), s_side(end), z0, z1, lift)
 
@@ -419,15 +455,33 @@ def strip(z0, z1, start, end, lift=0.004):
 # --------------------------------------------------------------------------- greenhouse surface
 
 def greenhouse_x(f, z):
-    base = surface(s_side(max(-2.16, min(f, 1.0))), BELT_Z)[0] - 0.008
-    return base - 0.175 * max(0.0, (z - BELT_Z) / 0.60) ** 1.25
+    belt = belt_z(f)
+    f = max(-2.16, min(f, 1.0))
+    return surface(s_side(f), belt_z(f))[0] - 0.008 - 0.175 * max(0.0, (z - belt) / 0.60) ** 1.25
 
 
 def roof_edge_z(f):
-    return 1.675 - 0.020 * ((f + 0.7) / 1.2) ** 2
+    """The roofline: highest above the front seats, then curving down to the spoiler."""
+    f = min(f, ROOF_FRONT)
+    return 1.715 - (0.028 * (f + 0.3) ** 2 + 0.18 * (f + 0.3) ** 4 if f > -0.3 else 0.060 * ((-0.3 - f) / 1.6) ** 2)
 
 
-ROOF_FRONT, ROOF_REAR = 0.36, -2.08
+def window_top(f):
+    return roof_edge_z(f) - 0.065
+
+
+ROOF_FRONT, ROOF_REAR = 0.24, -1.90
+ROOF_ROWS = (0, 0.05, 0.12, 0.22, 0.36, 0.52, 0.68, 0.84, 1)  # Closer together where the front curves.
+TAIL_LOW, TAIL_HIGH = 1.140, 1.592  # Window line and window top at the tail.
+
+
+def tail_v(z):
+    return (z - TAIL_LOW) / (TAIL_HIGH - TAIL_LOW)
+
+
+def sweep(v):
+    """Forward curve shared by the D-pillar, tail lamps and rear glass; v runs up the window."""
+    return 0.18 * max(0.0, v) ** 1.5
 
 
 def roof_point(v, t, drop=0.0, narrow=1.0):
@@ -440,43 +494,54 @@ def roof_point(v, t, drop=0.0, narrow=1.0):
 
 
 def windshield_point(t, v):
-    base = (0.80 * t, 1.02 + 0.125 * (1 - t * t), 1.055 + 0.04 * (1 - t * t))
+    base = (0.80 * t, 1.10 + 0.125 * (1 - t * t), 1.115 + 0.04 * (1 - t * t))
     p = lerp3(base, roof_point(0, t * 0.93, 0.006), v)
-    bulge = 0.022 * math.sin(math.pi * v)
+    bulge = 0.026 * math.sin(math.pi * v)
     return (p[0], p[1] + bulge * 0.6, p[2] + bulge * 0.8)
 
 
-def side_panel(front, rear, z0, z1, lift=0.0, depth=0.03, columns=1, rows=3):
+def side_panel(front, rear, z0=belt_z, z1=window_top, lift=0.0, depth=0.03, columns=1, rows=3, back=True):
     """Slab on the side of the greenhouse. front/rear are (f at bottom, f at top),
-    or a function from 0 at the bottom to 1 at the top."""
+    or a function from 0 at the bottom to 1 at the top. z0/z1 may be functions of f.
+    `columns` is a count, or the fractions from front to rear."""
 
     def edge(ends, v):
         return ends(v) if callable(ends) else lerp(ends[0], ends[1], v)
 
     outer = []
-    for c in range(columns + 1):
+    for across in ([c / columns for c in range(columns + 1)] if isinstance(columns, int) else columns):
         column = []
         for r in range(rows + 1):
             v = r / rows
-            f = lerp(edge(front, v), edge(rear, v), c / columns)
-            z = lerp(z0, z1(f) if callable(z1) else z1, v)
+            f = lerp(edge(front, v), edge(rear, v), across)
+            z = lerp(z0(f) if callable(z0) else z0, z1(f) if callable(z1) else z1, v)
             column.append((greenhouse_x(f, z) + lift, f, z))
         outer.append(column)
     if depth == 0:
         return grid(outer)
-    return thick(outer, lambda p: (p[0] - depth, p[1], p[2]))
+    return thick(outer, lambda p: (p[0] - depth, p[1], p[2]), back)
+
+
+def front_window(v):
+    """Front edge of the door glass: along the A-pillar, then rounded into the roofline."""
+    return lerp(1.01, 0.25, v) - 0.11 * max(0.0, (v - 0.70) / 0.30) ** 2
 
 
 def quarter_window(v):
     """Rear edge of the last side window: sloped, with rounded corners."""
     rounding = 0.12 * max(0.0, 1 - v / 0.30) ** 2 + 0.05 * max(0.0, (v - 0.85) / 0.15) ** 2
-    return lerp(-1.93, -1.77, v) + rounding
+    return lerp(-1.93, -1.77, v) + sweep(v) + rounding
+
+
+def tail_edge(v):
+    """Rear edge of the painted D-pillar, where the tail lamp begins."""
+    return lerp(-2.16, -2.06, v) + sweep(v)
 
 
 def rear_glass_edge(z, x_scale=1.0):
-    v = (z - BELT_Z) / 0.56
+    v = tail_v(z)
     x = lerp(0.70, 0.585, v) * x_scale
-    return (x, lerp(-2.325, -2.155, v) + 0.055 * x_scale ** 2, z)
+    return (x, lerp(-2.325, -2.155, v) + sweep(v) + 0.055 * x_scale ** 2, z)
 
 
 # --------------------------------------------------------------------------- parts
@@ -507,88 +572,104 @@ def build_body(collection):
     across = [-1, -0.8, -0.56, -0.5, -0.25, 0, 0.25, 0.5, 0.56, 0.8, 1]
     rows = []
     for i in range(HOOD_COLUMNS):
+        if i == len(_FRONT):
+            continue  # Nearly the same position as the next station; it would leave a crease.
         x, f, z = surface(ARC[i], top_z(OUTLINE[i][1]))
-        rise = smooth((2.27 - f) / 0.9)
-        bow = 0.125 * smooth((1.7 - f) / 0.68)
+        rise = smooth((2.34 - f) / 0.7)
+        bow = 0.125 * smooth((1.75 - f) / 0.64)
         rows.append([(x * t, f + bow * (1 - t * t),
                       z + rise * (0.034 * (1 - t * t) + (0.017 if abs(t) <= 0.5 else 0))) for t in across])
     body.add(grid(rows), "Paint", away_from=(0, 1.6, 0.2))
 
-    # Black cowl between the hood and the windshield.
+    # Black cowl, joined to the hood's edge so the driver cannot see under it.
     cowl = [windshield_point(t, 0.05) for t in across]
-    body.add(grid([[(x, f - 0.03, z - 0.006) for x, f, z in rows[-1]], [(x, f + 0.004, z) for x, f, z in cowl]]),
+    body.add(grid([rows[-1], [(x, f - 0.02, z - 0.008) for x, f, z in rows[-1]], [(x, f + 0.004, z) for x, f, z in cowl]]),
              "Trim_Black", away_from=(0, 1.1, 0.5))
 
     # Roof, roof sides, rear header and spoiler.
     ts = [-1, -0.9, -0.7, -0.35, 0, 0.35, 0.7, 0.9, 1]
-    body.add(grid([[roof_point(v / 8, t) for t in ts] for v in range(9)]), "Paint", away_from=(0, -0.8, 0.5))
-    body.add(side_panel((0.40, ROOF_FRONT), (-2.07, ROOF_REAR), 1.598, roof_edge_z, columns=8, rows=1), "Paint", mirror=True)
+    body.add(grid([[roof_point(v, t) for t in ts] for v in ROOF_ROWS]), "Paint", away_from=(0, -0.8, 0.5))
+    body.add(side_panel((0.28, ROOF_FRONT), (-1.90, ROOF_REAR), lambda f: window_top(f) - 0.012, roof_edge_z, columns=ROOF_ROWS, rows=1,
+                        back=False), "Paint", mirror=True)
     spoiler = []
     for t in (-0.92, -0.7, -0.35, 0, 0.35, 0.7, 0.92):
         x, f, z = roof_point(1, t)
-        spoiler.append([(x, f + 0.03, z - 0.003), (x, f - 0.10, z - 0.010), (x, f - 0.105, z - 0.030), (x, f + 0.03, 1.595)])
+        spoiler.append([(x, f + 0.03, z - 0.003), (x, f - 0.13, z - 0.014), (x, f - 0.135, z - 0.034), (x, f + 0.03, 1.585)])
     body.add(loft(spoiler), "Paint")
-    body.add(box((0, -2.20, 1.655), (0.34, 0.05, 0.018)), "Lamp_Red")
+    _, f, z = roof_point(1, 0)
+    body.add(box((0, f - 0.10, z - 0.050), (0.34, 0.05, 0.018)), "Lamp_Red")
 
     # Glass.
     wide = [i / 6 - 1 for i in range(13)]
     body.add(grid([[windshield_point(t, v / 4) for t in wide] for v in range(5)]), "Glass_Windshield", away_from=(0, 0, 0.8))
-    body.add(side_panel((1.00, 0.40), (-1.99, -1.80), BELT_Z, 1.61, lift=-0.012, depth=0, columns=8), "Glass_Tinted",
+    body.add(side_panel((1.08, 0.28), lambda v: lerp(-1.99, -1.80, v) + sweep(v), lift=-0.012, depth=0, columns=8), "Glass_Tinted",
              mirror=True, away_from=(0, 0, 1.2))
     body.add(grid([[(rear_glass_edge(z, abs(t))[0] * (1 if t > 0 else -1 if t < 0 else 0),
                      rear_glass_edge(z, abs(t))[1], z) for t in (-1, -0.66, -0.33, 0, 0.33, 0.66, 1)]
-                   for z in (1.05, 1.24, 1.43, 1.62)]), "Glass_Tinted", away_from=(0, 0, 1.2))
+                   for z in (1.14, 1.27, 1.39, 1.50, 1.61)]), "Glass_Tinted", away_from=(0, 0, 1.2))
 
     # Pillars: painted A and D, blacked-out B and C.
-    a_low = [(0.785, 1.075, 1.03), (0.872, 1.02, 1.03), (0.884, 0.95, 1.03), (0.815, 0.99, 1.03)]
+    a_low = [(0.785, 1.155, 1.09), (0.872, 1.10, 1.09), (0.884, 1.065, 1.09), (0.815, 1.09, 1.09)]
     wx, wf, wz = windshield_point(1, 1)
-    ax = greenhouse_x(0.3, 1.66)
-    a_high = [(wx - 0.012, wf + 0.015, wz + 0.004), (ax - 0.008, 0.375, 1.660), (ax, 0.315, 1.660), (ax - 0.045, 0.325, 1.645)]
-    middle = [lerp3(p, q, 0.5) for p, q in zip(a_low, a_high)]
-    middle[1] = (middle[1][0] + 0.014, middle[1][1] + 0.010, middle[1][2])
-    middle[2] = (middle[2][0] + 0.020, middle[2][1], middle[2][2])
-    body.add(loft([a_low, middle, a_high]), "Paint", mirror=True)
-    body.add(side_panel((-0.12, -0.13), (-0.24, -0.23), BELT_Z, 1.61, lift=-0.004), "Trim_Black", mirror=True)
-    body.add(side_panel((-1.08, -1.07), (-1.18, -1.17), BELT_Z, 1.61, lift=-0.004), "Trim_Black", mirror=True)
-    body.add(side_panel(quarter_window, (-2.16, -2.06), 1.045, 1.61, rows=8), "Paint", mirror=True)
+    az = roof_edge_z(ROOF_FRONT) + 0.001
+    ax = greenhouse_x(ROOF_FRONT - 0.06, az)
+    a_high = [(wx - 0.012, wf + 0.015, wz + 0.004), (ax - 0.008, ROOF_FRONT + 0.015, az),
+              (ax, ROOF_FRONT - 0.025, az), (ax - 0.045, ROOF_FRONT - 0.020, az - 0.015)]
+    sections = []
+    for v in (0, 0.25, 0.5, 0.75, 1):
+        swell = math.sin(math.pi * v)  # Follows the curve of the windshield.
+        sections.append([(x + dx * swell, f + 0.014 * swell, z + 0.018 * swell)
+                         for (x, f, z), dx in zip((lerp3(p, q, v) for p, q in zip(a_low, a_high)), (0, 0.014, 0.020, 0))])
+    # The last section sinks into the roof, so the pillar blends in without a step.
+    f = ROOF_FRONT - 0.16
+    edge, z = greenhouse_x(f, roof_edge_z(f)), roof_edge_z(f)
+    sections.append([(wx - 0.012, f, z - 0.004), (edge - 0.012, f, z - 0.004), (edge - 0.003, f - 0.02, z - 0.006), (edge - 0.045, f - 0.01, z - 0.02)])
+    body.add(loft(sections), "Paint", mirror=True)
+    body.add(side_panel((1.13, 0.37), front_window, lambda f: belt_z(f) - 0.015, lift=-0.010, depth=0.010, rows=8, back=False), "Paint", mirror=True)
+    body.add(side_panel((-0.12, -0.13), (-0.24, -0.23), lift=-0.004), "Trim_Black", mirror=True)
+    body.add(side_panel((-1.08, -1.07), (-1.18, -1.17), lift=-0.004), "Trim_Black", mirror=True)
+    body.add(side_panel(quarter_window, tail_edge, lambda f: belt_z(f) - 0.015, rows=8, back=False), "Paint", mirror=True)
 
     # Upper tail lamps run up the rear corners, continuing the lower housings.
     def corner(z):
-        v = (z - 1.045) / 0.565
-        f = lerp(-2.16, -2.06, v)
+        f = tail_edge(tail_v(z))
         outer = (greenhouse_x(f, z), f, z)
         inner = rear_glass_edge(z)
         bulge = ((outer[0] + inner[0]) / 2 + 0.030, (outer[1] + inner[1]) / 2 - 0.030, z)
         return [outer, bulge, (inner[0] - 0.012, inner[1] - 0.004, z), (inner[0] - 0.02, f + 0.05, z)]
 
-    body.add(loft([corner(1.045), corner(1.18), corner(1.33), corner(1.50)]), "Lamp_Red", mirror=True)
-    body.add(loft([corner(1.50), corner(1.63)]), "Paint", mirror=True)
+    body.add(loft([corner(z) for z in (1.135, 1.24, 1.34, 1.43, 1.50, 1.56)]), "Lamp_Red", mirror=True)
+    body.add(loft([corner(1.56), corner(1.64)]), "Paint", mirror=True)
     # The lower housing swells forward around the corner; amber and clear lenses sit in it.
-    body.add(patch(s_side(-1.98), s_rear(0.655), 0.735, 1.052, 0.012, slant=0.15), "Lamp_Red", mirror=True)
-    body.add(patch(s_rear(0.80), s_rear(0.668), 0.752, 0.832, 0.017), "Lamp_Clear", mirror=True)
+    body.add(patch(s_side(-1.98), s_rear(0.655), 0.83, 1.147, 0.012, slant=0.15), "Lamp_Red", mirror=True)
+    body.add(patch(s_rear(0.80), s_rear(0.668), 0.846, 0.918, 0.017), "Lamp_Clear", mirror=True)
 
     # Chrome around the side windows, and a slim rub strip on the doors.
-    body.add(side_panel((0.98, 0.96), (-1.80, -1.81), 1.042, 1.061, lift=0.006, depth=0.012, columns=7, rows=1),
+    body.add(side_panel((1.02, 1.00), (-1.80, -1.81), lambda f: belt_z(f) - 0.018, lambda f: belt_z(f) + 0.004, lift=0.006, depth=0.012, columns=7, rows=1, back=False),
              "Chrome", mirror=True)
-    body.add(side_panel((0.40, 0.39), (-1.72, -1.72), 1.594, 1.608, lift=0.005, depth=0.02, columns=6, rows=1),
+    body.add(side_panel((0.17, 0.16), (-1.54, -1.54), lambda f: window_top(f) - 0.018, lambda f: window_top(f) + 0.002, lift=0.005, depth=0.02, columns=6, rows=1, back=False),
              "Chrome", mirror=True)
-    body.add(side_panel(lambda v: quarter_window(v) + 0.012, lambda v: quarter_window(v) - 0.010, 1.042, 1.608,
-                        lift=0.005, depth=0.02, rows=8), "Chrome", mirror=True)
-    body.add(strip(0.525, 0.550, 0.955, -0.985, 0.007), "Trim_Black", mirror=True)
+    body.add(side_panel(lambda v: quarter_window(v) + 0.012, lambda v: quarter_window(v) - 0.013,
+                        lambda f: belt_z(f) - 0.018, lambda f: window_top(f) + 0.002,
+                        lift=0.005, depth=0.02, rows=8, back=False), "Chrome", mirror=True)
+    body.add(side_panel(lambda v: front_window(v) + 0.010, lambda v: front_window(v) - 0.012,
+                        lambda f: belt_z(f) - 0.018, lambda f: window_top(f) + 0.002,
+                        lift=0.005, depth=0.012, rows=8, back=False), "Chrome", mirror=True)
+    body.add(strip(0.675, 0.715, 0.955, -0.985, 0.007), "Trim_Black", mirror=True)
 
     # Door gaps, fuel door and handles.
-    for f, low in ((0.985, 0.34), (-0.18, 0.34), (-1.12, 0.66)):
-        body.add(patch(s_side(f + 0.005), s_side(f - 0.005), low, 1.045, 0.002, 0.01), "Seam", mirror=True)
+    for f, low in ((0.985, 0.37), (-0.18, 0.37), (-1.12, 0.72)):
+        body.add(patch(s_side(f + 0.005), s_side(f - 0.005), low, 1.105, 0.002, 0.01), "Seam", mirror=True)
     for f in (0.02, -0.92):
-        body.add(box((0.936, f, 0.885), (0.026, 0.20, 0.030), 0.008), "Paint", mirror=True)
+        body.add(box((0.941, f, 0.965), (0.026, 0.20, 0.030), 0.008), "Paint", mirror=True)
 
     # Egg-crate grille, wider at the top: plain bars in a chrome frame, with no emblem.
-    grille_low, grille_high = 0.705, 0.905
+    grille_low, grille_high = 0.778, 0.980
 
     def grille(t, z, lift):
         """t runs from -1 to 1 across the opening."""
-        x = t * lerp(0.325, 0.368, (z - grille_low) / (grille_high - grille_low))
-        return (x, surface(s_front(abs(x)), 0.80, lift)[1], z)
+        x = t * lerp(0.375, 0.415, (z - grille_low) / (grille_high - grille_low))
+        return (x, surface(s_front(abs(x)), z, lift)[1], z)
 
     def grille_bar(t0, z0, t1, z1, half, back, front, steps=1):
         sections = []
@@ -606,51 +687,51 @@ def build_body(collection):
     for i in range(1, 5):
         z = lerp(grille_low, grille_high, i / 5)
         grille_bar(-1, z, 1, z, 0.0045, -0.004, 0.020, 4)
-    frame = []
+    outline = []
+    middle = (grille_low + grille_high) / 2
     for cx, cz, start in ((1, 1, 0), (-1, 1, 90), (-1, -1, 180), (1, -1, 270)):
         for step in range(4):
             a = math.radians(start + step * 30)
-            t = cx * 0.875 + 0.125 * math.cos(a)
-            z = (grille_low + grille_high) / 2 + cz * 0.055 + 0.045 * math.sin(a)
-            ring = []
-            for grow, lift in ((-0.006, -0.02), (-0.006, 0.024), (0.013, 0.026), (0.013, -0.03)):
-                x, f, _ = grille(t, z, lift)
-                ring.append((x + grow * math.cos(a), f, z + grow * math.sin(a)))
-            frame.append(ring)
+            outline.append((cx * 0.875 + 0.125 * math.cos(a), middle + cz * 0.065 + 0.045 * math.sin(a), a))
+        if cx == cz:  # Extra points along the top and bottom, to follow the curve of the nose.
+            outline += [(cx * t, middle + cz * 0.110, math.radians(cz * 90)) for t in (0.45, 0, -0.45)]
+    frame = []
+    for t, z, a in outline:
+        ring = []
+        for grow, lift in ((-0.006, -0.02), (-0.006, 0.024), (0.013, 0.026), (0.013, -0.03)):
+            x, f, _ = grille(t, z, lift)
+            ring.append((x + grow * math.cos(a), f, z + grow * math.sin(a)))
+        frame.append(ring)
     body.add(grid(frame + frame[:1], close=True), "Chrome")
 
-    # Headlights: smoked housings with two round lamps, taller toward the fender.
-    def lamp_top(s):
-        return lerp(0.858, 0.935, smooth((s - s_front(0.38)) / 0.35))
-
-    body.add(patch(s_front(0.392), s_side(2.13), 0.722, lamp_top, 0.008, slant=0.035), "Cladding", mirror=True)
-    for x, z, radius in ((0.505, 0.812, 0.047), (0.650, 0.826, 0.066)):
-        px, pf, _ = surface(s_front(x), 0.815, 0.014)
-        body.add(rod((px, pf - 0.03, z), (px, pf + 0.026, z), radius, 14, radius * 0.92), "Chrome", mirror=True)
-        body.add(rod((px, pf, z), (px, pf + 0.032, z), radius * 0.80, 14, radius * 0.5), "Headlight", mirror=True)
-    body.add(patch(s_front(0.505), s_front(0.565), 0.728, 0.760, 0.014), "Lamp_Clear", mirror=True)
+    # Headlights: one smoked housing wrapped around each corner, with two round lamps set into it.
+    # The amber side marker (Signal_*_F) forms its outer end.
+    body.add(patch(s_front(LAMP_INNER), s_side(LAMP_OUTER), LAMP_LOW, lamp_top, 0.008), "Cladding", mirror=True)
+    for x, z, radius in ((0.572, 0.866, 0.050), (0.700, 0.888, 0.071)):
+        lamp(body, x, z, radius, 0.014, 0.014, "Chrome", radius * 0.94)
+        lamp(body, x, z, radius * 0.80, 0.014, 0.018, "Headlight", radius * 0.5)
+    body.add(patch(s_front(0.590), s_front(0.650), 0.774, 0.806, 0.014), "Lamp_Clear", mirror=True)
 
     # Bumpers: slim intakes, fog lamps, skid plates, reflectors and blank plates.
-    body.add(patch(0, s_front(0.42), 0.560, 0.625, 0.003), "Seam", mirror=True)
-    body.add(patch(s_front(0.53), s_front(0.80), 0.565, 0.605, 0.003), "Seam", mirror=True)
-    body.add(patch(0, s_front(0.41), 0.589, 0.596, 0.006), "Cladding", mirror=True)
-    fx, ff, _ = surface(s_front(0.62), 0.375, 0.012)
-    body.add(rod((fx, ff - 0.03, 0.375), (fx, ff + 0.004, 0.375), 0.044, 12), "Trim_Black", mirror=True)
-    body.add(rod((fx, ff - 0.03, 0.375), (fx, ff + 0.010, 0.375), 0.032, 12), "Headlight", mirror=True)
-    body.add(patch(0, s_front(0.40), 0.303, 0.335, 0.006), "Alloy", mirror=True)
-    body.add(patch(s_rear(0.55), ARC[-1], 0.303, 0.330, 0.006), "Alloy", mirror=True)
-    body.add(patch(s_rear(0.885), s_rear(0.60), 0.475, 0.525, 0.004), "Lamp_Red", mirror=True)
-    body.add(patch(0, s_front(0.155), 0.430, 0.535, 0.008), "Plate_Blank", mirror=True)
-    body.add(patch(s_rear(0.40), ARC[-1], 0.725, 0.905, 0.003), "Trim_Black", mirror=True)
-    body.add(patch(s_rear(0.155), ARC[-1], 0.745, 0.87, 0.007), "Plate_Blank", mirror=True)
-    body.add(patch(s_rear(0.43), ARC[-1], 0.912, 0.945, 0.020), "Chrome", mirror=True)
+    body.add(patch(0, s_front(0.42), 0.605, 0.670, 0.003), "Seam", mirror=True)
+    body.add(patch(s_front(0.53), s_front(0.80), 0.610, 0.650, 0.003), "Seam", mirror=True)
+    body.add(patch(0, s_front(0.41), 0.634, 0.641, 0.006), "Cladding", mirror=True)
+    lamp(body, 0.62, 0.415, 0.044, 0.006, 0.004, "Trim_Black", 0.044)
+    lamp(body, 0.62, 0.415, 0.032, 0.006, 0.008, "Headlight", 0.032)
+    body.add(patch(0, s_front(0.40), 0.333, 0.368, 0.006), "Alloy", mirror=True)
+    body.add(patch(s_rear(0.55), ARC[-1], 0.333, 0.362, 0.006), "Alloy", mirror=True)
+    body.add(patch(s_side(-2.14), s_rear(0.58), 0.620, 0.690, 0.004), "Lamp_Red", mirror=True)
+    body.add(patch(0, s_front(0.155), 0.475, 0.580, 0.008), "Plate_Blank", mirror=True)
+    body.add(patch(s_rear(0.40), ARC[-1], 0.785, 0.965, 0.003), "Trim_Black", mirror=True)
+    body.add(patch(s_rear(0.155), ARC[-1], 0.805, 0.930, 0.007), "Plate_Blank", mirror=True)
+    body.add(patch(s_rear(0.43), ARC[-1], 0.975, 1.008, 0.020), "Chrome", mirror=True)
 
     # Gray wheel-arch flares.
     for axle in AXLES:
         flare = []
         for a in ARCH_ANGLES:
             section = []
-            for radius, lift in ((ARCH_RADIUS - 0.004, -0.03), (ARCH_RADIUS - 0.004, 0.003), (ARCH_RADIUS + 0.045, 0.003), (ARCH_RADIUS + 0.052, -0.012)):
+            for radius, lift in ((ARCH_RADIUS - 0.004, -0.03), (ARCH_RADIUS - 0.004, 0.012), (ARCH_RADIUS + 0.064, 0.010), (ARCH_RADIUS + 0.074, -0.012)):
                 f, z = axle + radius * math.cos(a), max(SILL_Z, WHEEL_RADIUS + radius * math.sin(a))
                 x = surface(s_side(f), z)[0]
                 section.append((x + lift, f, z))
@@ -658,27 +739,38 @@ def build_body(collection):
         body.add(grid(flare), "Cladding", mirror=True, away_from=(0, axle, 0.6))
 
     # Floor pan and wheel-well liners.
-    body.add(box((0, 0, 0.29), (1.72, 1.96, 0.05)), "Trim_Black")
-    body.add(box((0, 0, 0.29), (1.0, 4.5, 0.05)), "Trim_Black")
+    body.add(box((0, 0, 0.32), (1.72, 1.96, 0.05)), "Trim_Black")
+    body.add(box((0, 0, 0.32), (1.0, 4.3, 0.05)), "Trim_Black")
     for axle in AXLES:
+        # Front wells leave room to steer; rear wells stay shallow so the back seat is hidden.
+        wall = 0.49 if axle > 0 else 0.665
         arc = [(axle + (ARCH_RADIUS + 0.004) * math.cos(a), WHEEL_RADIUS + (ARCH_RADIUS + 0.004) * math.sin(a))
                for a in ARCH_ANGLES]
         outer = [(surface(s_side(f), z)[0] - 0.012, f, z) for f, z in arc]
-        inner = [(0.49, f, z) for f, z in arc]
+        inner = [(wall, f, z) for f, z in arc]
         body.add(grid([outer, inner]), "Trim_Black", mirror=True, away_from=(0.7, axle, WHEEL_RADIUS))
-        points = inner + [(0.49, axle, SILL_Z)]
+        points = inner + [(wall, axle, SILL_Z)]
         n = len(inner)
         body.add((points, [(i, i + 1, n) for i in range(n - 1)]), "Trim_Black", mirror=True, away_from=(0.0, axle, 0.5))
+
+    # Silver running boards along the rocker panels.
+    path = [(0.79, 0.91, 0.312), (0.90, 0.81, 0.315), (0.90, -0.81, 0.315), (0.79, -0.91, 0.312)]
+    rings = []
+    for i, p in enumerate(path):
+        along = (Vector(path[min(i + 1, 3)]) - Vector(path[max(i - 1, 0)])).normalized()
+        side = along.cross(Vector((0, 0, 1))).normalized()
+        rings.append([tuple(Vector(p) + side * 0.040 * math.cos(a) + Vector((0, 0, 0.034 * math.sin(a))))
+                      for a in (k * math.tau / 10 for k in range(10))])
+    body.add(loft(rings), "Alloy", mirror=True)
 
     # Curved roof rails; their tops set the overall height.
     rail = []
     for i in range(11):
         u = i / 5 - 1
-        f = -0.90 - 1.06 * math.sin(u * math.pi / 2)
-        low = roof_edge_z(f) + 0.020
-        rail.append((greenhouse_x(f, roof_edge_z(f)) * 0.90, f, lerp(low, HEIGHT - 0.0125, 1 - math.sin(abs(u) * math.pi / 2) ** 6)))
+        f = -0.80 - math.sin(u * math.pi / 2)
+        rail.append((greenhouse_x(f, roof_edge_z(f)) * 0.90, f, roof_edge_z(f) + lerp(0.020, 0.0925, 1 - math.sin(abs(u) * math.pi / 2) ** 6)))
     body.add(bar(rail, 0.036, 0.025), "Trim_Black", mirror=True)
-    body.add(box((rail[5][0], -0.9, 1.725), (0.028, 0.06, 0.07)), "Trim_Black", mirror=True)
+    body.add(box((rail[5][0], -0.8, 1.768), (0.028, 0.06, 0.07)), "Trim_Black", mirror=True)
 
     # Wipers resting at the base of the windshield.
     for t0, t1 in ((-0.05, 0.62), (-0.72, -0.08)):
@@ -686,11 +778,12 @@ def build_body(collection):
         body.add(loft([[(x, f + 0.004, z - 0.004), (x, f + 0.016, z + 0.004), (x, f + 0.006, z + 0.014)] for x, f, z in ends]),
                  "Trim_Black")
 
-    ends = [rear_glass_edge(1.085, 0.05), rear_glass_edge(1.10, 0.32), rear_glass_edge(1.105, 0.62)]
+    ends = [rear_glass_edge(1.175, 0.05), rear_glass_edge(1.19, 0.32), rear_glass_edge(1.195, 0.62)]
     body.add(loft([[(x, f - 0.004, z - 0.008), (x, f - 0.020, z), (x, f - 0.004, z + 0.008)] for x, f, z in ends]), "Trim_Black")
 
     # The quoted 1.9 m width leaves out mirrors, so measure before adding them.
     width = 2 * max(abs(v.co.x) for v in body.bm.verts)
+    body.lift = CABIN_LIFT
     body.add(loft([[(0.86, 0.90, 1.075), (0.86, 0.80, 1.075), (0.86, 0.80, 1.115), (0.86, 0.90, 1.115)],
                    [(0.96, 0.87, 1.095), (0.96, 0.80, 1.095), (0.96, 0.80, 1.135), (0.96, 0.87, 1.135)]]),
              "Trim_Black", mirror=True)
@@ -705,6 +798,8 @@ def build_interior(collection):
     cabin = MeshBuilder("Cockpit_Interior")
     black, charcoal, accent = "Interior_Black", "Interior_Charcoal", "Interior_Accent"
     driver_x, wheel_f, wheel_z = STEERING_PIVOT
+    wheel_z -= CABIN_LIFT
+    cabin.lift = CABIN_LIFT
 
     # Dashboard cowl. Its top stays below the driver's line of sight to the hood.
     sections = []
@@ -722,7 +817,7 @@ def build_interior(collection):
     # Firewall and cowl: closes the gap between the dash and the base of the windshield.
     ts = [i / 4 for i in range(-4, 5)]
     edge = [windshield_point(t, 0.03) for t in ts]
-    cabin.add(grid([[(x, f - 0.12, 1.050) for x, f, z in edge], [(x, f - 0.004, z) for x, f, z in edge],
+    cabin.add(grid([[(x, f - 0.20, 1.050) for x, f, z in edge], [(x, f - 0.004, z - cabin.lift) for x, f, z in edge],
                     [(x, f - 0.004, 0.30) for x, f, z in edge]]), black, away_from=(0, 1.6, 0.8))
 
     # Instrument hood with two round gauges.
@@ -741,6 +836,7 @@ def build_interior(collection):
 
     # Raised pop-up housing for Dash_GPS_Screen.
     gx, gf, gz = GPS_CENTER
+    gz -= CABIN_LIFT
     cabin.add(loft([[(gx - w, f0, z), (gx + w, f0, z), (gx + w * 0.9, f1, z), (gx - w * 0.9, f1, z)]
                     for w, f0, f1, z in ((0.150, 0.800, 0.960, 1.060), (0.146, 0.806, 0.950, 1.094))]), charcoal)
     cabin.add(box((gx, gf + 0.014, gz), (GPS_SIZE[0] + 0.026, 0.024, GPS_SIZE[1] + 0.024), 0.005, tilt=GPS_TILT), "Screen")
@@ -819,50 +915,56 @@ def build_interior(collection):
     cabin.add(box((0, 0, 0.33), (1.70, 2.03, 0.03)), charcoal)
     cabin.add(box((0, -1.62, 0.800), (1.58, 1.02, 0.03)), charcoal)
     cabin.add(box((0, -1.13, 0.56), (1.60, 0.03, 0.48)), charcoal)
+    cabin.lift = 0.0  # Everything below follows the body instead.
     fs = (1.0, 0.5, 0.0, -0.5, -1.0, -1.5, -1.95, -2.10)
     trim = []
     for f in fs:
-        edge = greenhouse_x(f, BELT_Z)
-        low = 0.33 if f > -1.01 else 0.79
-        trim.append([(edge - 0.050, f, low), (edge - 0.050, f, 0.80), (edge - 0.062, f, 0.95), (edge - 0.028, f, 1.068),
-                     (edge - 0.004, f, 1.066), (edge - 0.004, f, low)])
+        belt = belt_z(f)
+        edge = greenhouse_x(f, belt)
+        low = 0.38 if f > -1.01 else 0.85
+        trim.append([(edge - 0.050, f, low), (edge - 0.050, f, 0.86), (edge - 0.062, f, belt - 0.11), (edge - 0.028, f, belt + 0.008),
+                     (edge - 0.004, f, belt + 0.006), (edge - 0.004, f, low)])
     panels = loft(trim)
     cabin.add(panels, ["Tan" if i < 24 and i % 6 == 0 else black for i in range(len(panels[1]))], mirror=True)
     for f in (0.42, -0.62):
-        cabin.add(box((0.795, f - 0.05, 0.80), (0.085, 0.46, 0.05), 0.012), charcoal, mirror=True)
-        cabin.add(box((0.812, f + 0.17, 0.965), (0.018, 0.11, 0.022)), accent, mirror=True)
-    cabin.add(box((0, -2.255, 0.925), (1.36, 0.03, 0.26)), black)
+        cabin.add(box((0.795, f - 0.05, 0.86), (0.085, 0.46, 0.05), 0.012), charcoal, mirror=True)
+        cabin.add(box((0.812, f + 0.17, 1.025), (0.018, 0.11, 0.022)), accent, mirror=True)
+    cabin.add(box((0, -2.255, 1.000), (1.36, 0.03, 0.29)), black)
 
     # Matte-black pillar covers and headliner, just inside the painted parts.
     wx, wf, wz = windshield_point(1, 1)
-    a_low = [(0.764, 1.055, 1.03), (0.862, 0.995, 1.03), (0.868, 0.930, 1.03), (0.805, 0.965, 1.03)]
-    a_high = [(wx - 0.034, wf - 0.002, wz - 0.004), (wx + 0.034, 0.33, 1.642), (wx + 0.034, 0.290, 1.638), (wx - 0.022, 0.31, 1.630)]
+    a_low = [(0.764, 1.135, 1.09), (0.862, 1.085, 1.09), (0.868, 1.045, 1.09), (0.805, 1.075, 1.09)]
+    a_high = [(wx - 0.034, wf - 0.002, wz - 0.004), (wx + 0.034, ROOF_FRONT - 0.03, wz - 0.016),
+              (wx + 0.034, ROOF_FRONT - 0.055, wz - 0.020), (wx - 0.022, ROOF_FRONT - 0.045, wz - 0.028)]
     middle = [lerp3(p, q, 0.5) for p, q in zip(a_low, a_high)]
     middle = [(x + (0.012 if i in (1, 2) else 0.0), f + 0.004, z + 0.004) for i, (x, f, z) in enumerate(middle)]
     cabin.add(loft([a_low, middle, a_high]), black, mirror=True)
-    for front, rear in (((-0.105, -0.115), (-0.255, -0.245)), ((-1.065, -1.055), (-1.195, -1.185)), ((-1.79, -1.75), (-2.13, -2.03))):
-        cabin.add(side_panel(front, rear, 1.05, 1.62, lift=-0.036, depth=0.022), black, mirror=True)
-    cabin.add(side_panel((0.36, 0.33), (-2.05, -2.05), 1.585, 1.648, lift=-0.032, depth=0.02, columns=8, rows=1), black, mirror=True)
+    cabin.add(side_panel((1.10, 0.34), lambda v: front_window(v) - 0.004, z1=lambda f: window_top(f) + 0.01, lift=-0.024, depth=0,
+                         rows=8), black, mirror=True, away_from=(2, 0.7, 1.4))
+    for front, rear in (((-0.105, -0.115), (-0.255, -0.245)), ((-1.065, -1.055), (-1.195, -1.185)), (lambda v: lerp(-1.79, -1.75, v) + sweep(v), lambda v: lerp(-2.13, -2.03, v) + sweep(v))):
+        cabin.add(side_panel(front, rear, z1=lambda f: window_top(f) + 0.01, lift=-0.036, depth=0.022, back=False), black, mirror=True)
+    cabin.add(side_panel((0.24, 0.21), (-1.87, -1.87), lambda f: window_top(f) - 0.025,
+                         lambda f: roof_edge_z(f) - 0.027, lift=-0.032, depth=0.02, columns=8, rows=1, back=False), black, mirror=True)
     ts = [-1, -0.7, -0.35, 0, 0.35, 0.7, 1]
     cabin.add(grid([[roof_point(v / 6, t, 0.030, 0.955) for t in ts] for v in range(7)]), black, away_from=(0, -0.8, 3))
     for side in (1, -1):
-        cabin.add(box((side * 0.33, 0.325, 1.672), (0.34, 0.12, 0.014), tilt=0.12), charcoal)
+        cabin.add(box((side * 0.33, 0.205, 1.706), (0.34, 0.12, 0.014), tilt=0.12), charcoal)
 
     # Covers behind the tail lamps and above the tailgate glass.
     corner = []
-    for z in (1.05, 1.335, 1.62):
-        f = lerp(-2.16, -2.06, (z - 1.045) / 0.565)
+    for z in (1.14, 1.32, 1.47, 1.60):
+        f = tail_edge(tail_v(z))
         x, glass_f, _ = rear_glass_edge(z)
         corner.append([(greenhouse_x(f, z) - 0.045, f + 0.07, z), (x - 0.030, f + 0.056, z), (x - 0.026, glass_f + 0.004, z)])
     cabin.add(grid(corner), black, mirror=True, away_from=(1.0, -2.3, 1.3))
     header = [roof_point(1, t / 4, 0.028, 0.93) for t in range(-4, 5)]
-    cabin.add(grid([[(x, f + 0.045, z) for x, f, z in header], [(x, f + 0.045, 1.588) for x, f, z in header],
-                    [(x, f - 0.02, 1.588) for x, f, z in header]]), black, away_from=(0, -2.4, 1.7))
+    cabin.add(grid([[(x, f + 0.045, z) for x, f, z in header], [(x, f + 0.045, 1.575) for x, f, z in header],
+                    [(x, f - 0.02, 1.575) for x, f, z in header]]), black, away_from=(0, -2.4, 1.7))
 
     # Rear-view mirror.
-    cabin.add(rod((0, 0.50, 1.672), (0, 0.45, 1.615), 0.010, 6), black)
-    cabin.add(box((0, 0.44, 1.600), (0.235, 0.030, 0.062), 0.010), black)
-    cabin.add(box((0, 0.423, 1.600), (0.215, 0.004, 0.046)), accent)
+    cabin.add(rod((0, 0.43, 1.690), (0, 0.415, 1.640), 0.010, 6), black)
+    cabin.add(box((0, 0.41, 1.625), (0.235, 0.030, 0.062), 0.010), black)
+    cabin.add(box((0, 0.393, 1.625), (0.215, 0.004, 0.046)), accent)
     return cabin.finish(collection)
 
 
@@ -885,6 +987,75 @@ def build_gps_screen(collection, cockpit):
     screen.parent = cockpit
     collection.objects.link(screen)
     return screen
+
+
+def decal_image(width=512, height=170):
+    """Black lettering on yellow, drawn from Blender's built-in font."""
+    curve = bpy.data.curves.new("decal_text", "FONT")
+    curve.body, curve.offset = DECAL_TEXT, 0.018  # The offset makes it bold.
+    text = bpy.data.objects.new("decal_text", curve)
+    mesh = text.to_mesh()
+    mesh.calc_loop_triangles()
+    points = np.array([v.co[:2] for v in mesh.vertices])
+    triangles = [tuple(t.vertices) for t in mesh.loop_triangles]
+    text.to_mesh_clear()
+    bpy.data.objects.remove(text)
+    bpy.data.curves.remove(curve)
+
+    # Fit the text inside the border, then fill its triangles at twice the final size.
+    low, high = points.min(axis=0), points.max(axis=0)
+    box_size, margin = np.array((width, height)) * 2, np.array((0.055, 0.25))
+    points = ((points - low) / (high - low) * (1 - 2 * margin) + margin) * box_size
+    ys, xs = np.mgrid[0:height * 2, 0:width * 2] + 0.5
+    ink = np.zeros(xs.shape, dtype=bool)
+    for a, b, c in triangles:
+        sides = [(q[0] - p[0]) * (ys - p[1]) - (q[1] - p[1]) * (xs - p[0])
+                 for p, q in ((points[a], points[b]), (points[b], points[c]), (points[c], points[a]))]
+        ink |= np.all([s >= 0 for s in sides], axis=0) | np.all([s <= 0 for s in sides], axis=0)
+    edge = np.minimum(np.minimum(xs, width * 2 - xs), np.minimum(ys, height * 2 - ys))
+    ink |= (edge > 10) & (edge < 18)
+    cover = ink.reshape(height, 2, width, 2).mean(axis=(1, 3))[..., None]
+
+    pixels = np.ones((height, width, 4), dtype=np.float32)
+    pixels[..., :3] = np.array((1.0, 0.84, 0.05)) * (1 - cover) + 0.03 * cover
+    old = bpy.data.images.get("Student_Driver_Decal")
+    if old:
+        bpy.data.images.remove(old)
+    image = bpy.data.images.new("Student_Driver_Decal", width, height)
+    image.pixels.foreach_set(pixels.ravel())
+    image.update()
+    image.pack()
+    return image
+
+
+def build_decal(collection, body):
+    """A sticker that hugs the left rear quarter panel, reading from front to rear."""
+    front, rear = (s_side(f) for f in DECAL_SPAN)
+    across = [front] + [s for s in ARC if front + 0.004 < s < rear - 0.004] + [rear]
+    mid = (DECAL_Z[0] + DECAL_Z[1]) / 2
+    crease = MID_Z + 0.35 * (top_z(sum(DECAL_SPAN) / 2) - MID_Z)  # Matches the body's own row.
+    zs = [DECAL_Z[0], crease if DECAL_Z[0] < crease < DECAL_Z[1] else mid, DECAL_Z[1]]
+    points, faces = grid([[surface(s, z, 0.004) for z in zs] for s in across])
+    uvs = [((s - front) / (rear - front), (z - zs[0]) / (zs[-1] - zs[0])) for s in across for z in zs]
+
+    mesh = bpy.data.meshes.new(DECAL_NAME + "_Mesh")
+    mesh.from_pydata([to_blender(p) for p in points], [], faces)
+    if sum(p.normal.x for p in mesh.polygons) < 0:
+        mesh.flip_normals()
+    layer = mesh.uv_layers.new(name="UVMap")
+    for loop in mesh.loops:
+        layer.data[loop.index].uv = uvs[loop.vertex_index]
+    material = get_material("Decal_Yellow")
+    nodes = material.node_tree.nodes
+    texture = nodes.get("Decal") or nodes.new("ShaderNodeTexImage")
+    texture.name, texture.image = "Decal", decal_image()
+    shader = next(n for n in nodes if n.type == "BSDF_PRINCIPLED")
+    material.node_tree.links.new(texture.outputs["Color"], shader.inputs["Base Color"])
+    mesh.materials.append(material)
+    decal = bpy.data.objects.new(DECAL_NAME, mesh)
+    decal.parent = body
+    collection.objects.link(decal)
+    return decal
 
 
 def build_mascot(collection, cockpit):
@@ -973,8 +1144,9 @@ def build_wheel(collection, name, side, front):
         for radius, width, face in ((0.050, 0.024, 0.082), (0.150, 0.027, 0.098), (0.230, 0.036, 0.104)):
             c = along * radius
             sections.append([tuple(c + across * k * width / 2 + Vector((x, 0, 0)))
-                             for k, x in ((-1, face - 0.03), (1, face - 0.03), (0.8, face), (-0.8, face))])
-        wheel.add(out(loft(sections)), "Alloy")
+                             for k, x in ((1, face - 0.03), (0.8, face), (-0.8, face), (-1, face - 0.03))])
+        # The backs are open: the brake disc and rim hide them.
+        wheel.add(out(grid(sections)), "Alloy", away_from=tuple(along * 0.15))
     return wheel.finish(collection, (side * TRACK / 2, AXLES[0] if front else AXLES[1], WHEEL_RADIUS))
 
 
@@ -982,9 +1154,10 @@ def build_signal(collection, name, side, front):
     lens = MeshBuilder(name)
     if front:
         # The outer corner lens shows from the side; the small inner one shows from ahead.
-        parts = [patch(s_front(0.805), s_side(2.145), 0.738, 0.905, 0.014), patch(s_front(0.415), s_front(0.495), 0.728, 0.760, 0.014)]
+        parts = [patch(s_front(0.79), s_side(LAMP_OUTER) - 0.006, LAMP_LOW + 0.006, lambda s: lamp_top(s) - 0.008, 0.014),
+                 patch(s_front(0.490), s_front(0.580), 0.774, 0.806, 0.014)]
     else:
-        parts = [patch(s_side(-2.10), s_rear(0.668), 0.842, 0.925, 0.018)]
+        parts = [patch(s_side(-2.10), s_rear(0.668), 0.930, 1.010, 0.018)]
     parts = [([(x * side, f, z) for x, f, z in points], faces) for points, faces in parts]
     points = [p for part in parts for p in part[0]]
     origin = tuple((min(p[i] for p in points) + max(p[i] for p in points)) / 2 for i in range(3))
@@ -995,7 +1168,7 @@ def build_signal(collection, name, side, front):
 
 # --------------------------------------------------------------------------- checks and export
 
-def validate(objects, children, body_width):
+def validate(objects, children, decal, body_width):
     """Raises if the model breaks the contract the game relies on. Returns a summary."""
     problems = []
 
@@ -1043,7 +1216,13 @@ def validate(objects, children, body_width):
         if top.z + 0.015 > limit:
             problems.append(f"{o.name} reaches {top.z:.3f} m and would hide the road above {limit:.3f} m")
 
-    counts = {o.name: sum(len(p.vertices) - 2 for p in o.data.polygons) for o in objects + children}
+    if decal.name != DECAL_NAME or decal.parent != by_name["Car_Body"] or min(v.co.x for v in decal.data.vertices) < 0.8:
+        problems.append("the decal must be a child of Car_Body on its left side")
+    roof = [roof_edge_z(lerp(-0.3, ROOF_REAR, i / 8)) for i in range(9)]
+    if any(b >= a for a, b in zip(roof, roof[1:])):
+        problems.append("the roofline must fall steadily toward the spoiler")
+
+    counts = {o.name: sum(len(p.vertices) - 2 for p in o.data.polygons) for o in objects + children + [decal]}
     if sum(counts.values()) >= MAX_TRIANGLES:
         problems.append(f"{sum(counts.values())} triangles; the limit is under {MAX_TRIANGLES}: {counts}")
     if problems:
@@ -1094,10 +1273,11 @@ def main():
     children = [build_gps_screen(collection, objects[1])]
     if INCLUDE_MASCOT:
         children.append(build_mascot(collection, objects[1]))
-    counts, size = validate(objects, children, body_width)
+    decal = build_decal(collection, body)
+    counts, size = validate(objects, children, decal, body_width)
 
     bpy.ops.object.select_all(action="DESELECT")
-    for obj in objects + children:
+    for obj in objects + children + [decal]:
         obj.select_set(True)
     bpy.context.view_layer.objects.active = body
     target.parent.mkdir(parents=True, exist_ok=True)
