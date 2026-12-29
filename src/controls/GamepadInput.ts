@@ -5,6 +5,11 @@ type Pedal =
   | { kind: 'axis'; index: number; released: number; pressed: number }
   | { kind: 'button'; index: number }
 
+/** Reported as four buttons, or as one "hat" axis that steps clockwise from -1 (up) to 1 (up-left). */
+type DPad =
+  | { kind: 'buttons'; down: number; left: number; right: number }
+  | { kind: 'hat'; axis: number }
+
 interface WheelProfile {
   name: string
   matches(pad: Gamepad): boolean
@@ -14,6 +19,8 @@ interface WheelProfile {
   buttons: Record<number, Action>
   /** Stick that turns the view: [sideways, up-down] axis numbers. */
   lookAxes?: [number, number]
+  /** Turns the head left, right and back. */
+  lookPad: DPad
 }
 
 /**
@@ -29,6 +36,7 @@ const PROFILES: WheelProfile[] = [
     brake: { kind: 'button', index: 6 },
     buttons: { 4: 'signalLeft', 5: 'signalRight', 0: 'toggleGear', 2: 'rewind', 3: 'toggleCamera' },
     lookAxes: [2, 3],
+    lookPad: { kind: 'buttons', down: 13, left: 14, right: 15 },
   },
   {
     // Logitech layout, also used as the fallback for unknown wheels.
@@ -38,6 +46,7 @@ const PROFILES: WheelProfile[] = [
     throttle: { kind: 'axis', index: 2, released: 1, pressed: -1 },
     brake: { kind: 'axis', index: 5, released: 1, pressed: -1 },
     buttons: { 5: 'signalLeft', 4: 'signalRight', 0: 'toggleGear', 1: 'rewind', 3: 'toggleCamera' },
+    lookPad: { kind: 'hat', axis: 9 },
   },
 ]
 
@@ -97,6 +106,8 @@ export class GamepadInput implements InputSource {
       }
     }
 
+    this.readLookPad(pad, profile.lookPad, look)
+
     for (const [index, action] of Object.entries(profile.buttons)) {
       const i = Number(index)
       const pressed = pad.buttons[i]?.pressed ?? false
@@ -107,6 +118,23 @@ export class GamepadInput implements InputSource {
 
   dispose(): void {
     // Polling only: no listeners to remove.
+  }
+
+  /** Adds to any look keys already held. */
+  private readLookPad(pad: Gamepad, dpad: DPad, look: LookInput): void {
+    if (dpad.kind === 'buttons') {
+      look.left ||= pad.buttons[dpad.left]?.pressed ?? false
+      look.right ||= pad.buttons[dpad.right]?.pressed ?? false
+      look.back ||= pad.buttons[dpad.down]?.pressed ?? false
+      return
+    }
+    // Eighths of a turn clockwise from up. Released pads read outside 0-7, or between steps.
+    const turn = ((pad.axes[dpad.axis] ?? NaN) + 1) * 3.5
+    const step = Math.round(turn)
+    if (!(Math.abs(turn - step) < 0.15) || step < 0 || step > 7) return
+    look.right ||= step >= 1 && step <= 3
+    look.back ||= step >= 3 && step <= 5
+    look.left ||= step >= 5
   }
 
   private readPedal(pad: Gamepad, pedal: Pedal): number {

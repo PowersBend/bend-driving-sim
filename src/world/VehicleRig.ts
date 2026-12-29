@@ -10,6 +10,15 @@ const X_AXIS = new THREE.Vector3(1, 0, 0)
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
 const Z_AXIS = new THREE.Vector3(0, 0, 1)
 
+/** How the road tilts the car. Angles in radians. */
+export interface GroundPose {
+  y: number
+  /** Positive is uphill. */
+  slope: number
+  /** Positive leans right. */
+  bank: number
+}
+
 interface Part {
   object: THREE.Object3D
   /** Orientation as authored in the model; animation is applied on top. */
@@ -57,9 +66,9 @@ export class VehicleRig {
     this.root.add(this.sprung, ...this.wheels.map((w) => w.object))
   }
 
-  update(state: VehicleState, signalLit: boolean): void {
-    this.root.position.set(state.x, 0, state.z)
-    this.root.rotation.y = state.heading
+  update(state: VehicleState, pose: GroundPose, signalLit: boolean): void {
+    this.root.position.set(state.x, pose.y, state.z)
+    this.root.rotation.set(-pose.slope, state.heading, pose.bank, 'YXZ')
     this.sprung.rotation.set(state.pitch, 0, state.roll)
 
     this.spin.setFromAxisAngle(X_AXIS, state.wheelSpin)

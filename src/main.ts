@@ -11,13 +11,18 @@ import { RewindButton } from './ui/RewindButton.ts'
 import { CameraRig } from './world/CameraRig.ts'
 import { disposeModel, loadVehicleModel } from './world/loadVehicleModel.ts'
 import { createPlaceholderModel } from './world/placeholderModel.ts'
-import { TestGrid } from './world/TestGrid.ts'
-import { VehicleRig } from './world/VehicleRig.ts'
+import { HorizonRing } from './world/HorizonRing.ts'
+import { TileStreamer } from './world/TileStreamer.ts'
+import { VehicleRig, type GroundPose } from './world/VehicleRig.ts'
 
 const MPH_PER_MPS = 2.23694
 const MAX_FRAME_TIME = 0.1
-const SKY = 0xa9c6de
-const SUN_OFFSET = new THREE.Vector3(12, 22, -10)
+/** Matches HAZE in scripts/bake_bend_tiles.py, so distant ground melts into the horizon. */
+const HAZE = 0xc3d5e2
+/** Early-afternoon sun in the south-southwest, high over the desert. */
+const SUN_OFFSET = new THREE.Vector3(-55, 105, 80)
+const SHADOW_RANGE = 70
+const SHADOW_MAP = 2048
 
 const canvas = document.querySelector<HTMLCanvasElement>('#scene')!
 const ui = document.querySelector<HTMLElement>('#ui')!
@@ -25,26 +30,31 @@ const ui = document.querySelector<HTMLElement>('#ui')!
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true })
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
 renderer.shadowMap.enabled = true
+renderer.shadowMap.type = THREE.PCFShadowMap
 
 const scene = new THREE.Scene()
-scene.background = new THREE.Color(SKY)
-scene.fog = new THREE.Fog(SKY, 120, 600)
-scene.add(new THREE.HemisphereLight(0xdcecff, 0x5a5650, 2))
-const sun = new THREE.DirectionalLight(0xfff1dc, 2.6)
+scene.background = new THREE.Color(HAZE)
+scene.fog = new THREE.Fog(HAZE, 180, 560)
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x8a7a5c, 1.7))
+const sun = new THREE.DirectionalLight(0xfff0d6, 2.9)
 sun.castShadow = true
-sun.shadow.mapSize.set(1024, 1024)
+sun.shadow.mapSize.set(SHADOW_MAP, SHADOW_MAP)
+sun.shadow.bias = -0.0006
 sun.shadow.normalBias = 0.03
-Object.assign(sun.shadow.camera, { left: -6, right: 6, top: 6, bottom: -6, near: 1, far: 50 })
+sun.shadow.radius = 2
+Object.assign(sun.shadow.camera,
+  { left: -SHADOW_RANGE, right: SHADOW_RANGE, top: SHADOW_RANGE, bottom: -SHADOW_RANGE, near: 1, far: 320 })
 scene.add(sun, sun.target)
 
 const bus = new EventBus()
 const physics = new VehiclePhysics(DEFAULT_VEHICLE)
 const input = new InputManager(ui, canvas, bus)
-const grid = new TestGrid(renderer.capabilities.getMaxAnisotropy())
+const tiles = new TileStreamer()
+const horizon = new HorizonRing()
 // The simple box SUV stands in until the real model arrives, and stays if it cannot load.
 let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICLE)
 const cameras = new CameraRig(DEFAULT_VEHICLE)
-scene.add(grid.group, rig.root)
+scene.add(horizon.group, tiles.group, rig.root)
 loadVehicleModel(DEFAULT_VEHICLE)
   .then((model) => {
     const loaded = new VehicleRig(model, DEFAULT_VEHICLE)
@@ -55,8 +65,20 @@ loadVehicleModel(DEFAULT_VEHICLE)
   })
   .catch((error: unknown) => console.warn('Keeping the placeholder SUV: the vehicle model did not load.', error))
 
+horizon.load().catch((error: unknown) => console.warn('The mountain horizon did not load.', error))
+
 const previous: VehicleState = { ...physics.state }
 const shown: VehicleState = { ...physics.state }
+const pose: GroundPose = { y: 0, slope: 0, bank: 0 }
+
+tiles.start()
+  .then(({ spawn }) => {
+    const [x, y, z] = spawn.position
+    physics.placeAt(x, y, z, spawn.heading)
+    Object.assign(previous, physics.state)
+    cameras.snap(spawn.heading)
+  })
+  .catch((error: unknown) => console.error('The Bend map did not load. Run scripts/bake_bend_tiles.py.', error))
 
 bus.on('modeSelected', (mode) => input.setMode(mode))
 bus.on('modeSelectorOpened', () => input.setMode(null))
@@ -86,6 +108,38 @@ resize()
 
 const SMOOTHED = ['x', 'z', 'heading', 'steerAngle', 'pitch', 'roll'] as const
 
+/** Rests the car on the road under its axles and sides. */
+function followGround(dt: number): void {
+  const sin = Math.sin(shown.heading)
+  const cos = Math.cos(shown.heading)
+  const reach = DEFAULT_VEHICLE.wheelbase / 2
+  const half = DEFAULT_VEHICLE.track / 2
+  const height = (forward: number, left: number) => tiles.heightAt(
+    shown.x + sin * forward + cos * left, shown.z + cos * forward - sin * left, physics.state.y)
+  const front = height(reach, 0)
+  const rear = height(-reach, 0)
+  const y = (front + rear) / 2
+  physics.state.y = y
+  // Ease over curbs and seams, but keep up with real hills.
+  const blend = 1 - Math.exp(-18 * dt)
+  pose.y += (y - pose.y) * blend
+  pose.slope += (Math.atan2(front - rear, 2 * reach) - pose.slope) * blend
+  pose.bank += (Math.atan2(height(0, half) - height(0, -half), 2 * half) - pose.bank) * blend
+}
+
+const sunTurn = new THREE.Matrix4().lookAt(SUN_OFFSET, new THREE.Vector3(), THREE.Object3D.DEFAULT_UP)
+const sunTurnBack = sunTurn.clone().invert()
+const SHADOW_TEXEL = (2 * SHADOW_RANGE) / SHADOW_MAP
+
+/** Moves the shadow area with the car in whole texels, so shadow edges do not shimmer. */
+function aimSun(): void {
+  const target = sun.target.position.set(shown.x, pose.y, shown.z).applyMatrix4(sunTurnBack)
+  target.x = Math.round(target.x / SHADOW_TEXEL) * SHADOW_TEXEL
+  target.y = Math.round(target.y / SHADOW_TEXEL) * SHADOW_TEXEL
+  target.applyMatrix4(sunTurn)
+  sun.position.copy(target).add(SUN_OFFSET)
+}
+
 let lastTime = performance.now()
 let accumulator = 0
 
@@ -94,7 +148,8 @@ function frame(now: number): void {
   const dt = Math.min(MAX_FRAME_TIME, Math.max(0, (now - lastTime) / 1000))
   lastTime = now
 
-  if (input.mode) {
+  // Wait for the road under the car, both at startup and if loading falls behind.
+  if (input.mode && tiles.ready(physics.state.x, physics.state.z)) {
     input.update(dt)
     accumulator += dt
     while (accumulator >= PHYSICS_DT) {
@@ -109,11 +164,12 @@ function frame(now: number): void {
   const alpha = accumulator / PHYSICS_DT
   for (const key of SMOOTHED) shown[key] = previous[key] + (s[key] - previous[key]) * alpha
 
-  rig.update(shown, physics.signalLit)
-  cameras.update(shown, rig, input.look, dt)
-  grid.update(shown.x, shown.z)
-  sun.target.position.set(shown.x, 0, shown.z)
-  sun.position.copy(sun.target.position).add(SUN_OFFSET)
+  tiles.update(shown.x, shown.z)
+  followGround(dt)
+  rig.update(shown, pose, physics.signalLit)
+  cameras.update(shown, pose, rig, input.look, dt)
+  horizon.update(cameras.camera)
+  aimSun()
 
   const steerDeg = THREE.MathUtils.radToDeg(s.steerAngle)
   bus.emit('telemetry', {

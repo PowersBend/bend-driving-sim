@@ -21,8 +21,12 @@ export class RewindBuffer<T extends object> {
   restoreOldest(target: T): boolean {
     if (this.count === 0) return false
     Object.assign(target, this.slots[(this.next - this.count + this.capacity) % this.capacity])
+    this.clear()
+    return true
+  }
+
+  clear(): void {
     this.count = 0
     this.next = 0
-    return true
   }
 }

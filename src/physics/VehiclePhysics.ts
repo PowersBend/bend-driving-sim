@@ -9,6 +9,8 @@ export type Gear = 'D' | 'R'
 export interface VehicleState {
   x: number
   z: number
+  /** Ground height under the car. Set by the world; it does not affect handling yet. */
+  y: number
   heading: number
   /** Signed m/s along the car's forward axis. */
   speed: number
@@ -58,7 +60,7 @@ export class VehiclePhysics {
   readonly config: VehicleConfig
   readonly maxSteerAngle: number
   readonly state: VehicleState = {
-    x: 0, z: 0, heading: 0, speed: 0, yawRate: 0, steerAngle: 0, throttle: 0, brake: 0,
+    x: 0, z: 0, y: 0, heading: 0, speed: 0, yawRate: 0, steerAngle: 0, throttle: 0, brake: 0,
     pitch: 0, pitchRate: 0, roll: 0, rollRate: 0, wheelSpin: 0,
     gear: 'D', signal: 'off', signalArmed: false, signalClock: 0,
   }
@@ -81,6 +83,12 @@ export class VehiclePhysics {
     this.stepMotion(dt)
     this.stepBody(accel, dt)
     this.stepSignal(dt)
+  }
+
+  /** Puts the car somewhere new, at rest, with nothing to rewind to. */
+  placeAt(x: number, y: number, z: number, heading: number): void {
+    Object.assign(this.state, new VehiclePhysics(this.config).state, { x, y, z, heading })
+    this.history.clear()
   }
 
   /** Goes back up to REWIND_SECONDS. Returns false when there is no history. */

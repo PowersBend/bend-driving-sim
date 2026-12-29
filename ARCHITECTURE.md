@@ -10,7 +10,7 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
 ```
 - Physics runs at a fixed 120 Hz. Rendering interpolates between the last two states, so handling does not depend on frame rate.
 - `DriveInput` is the same for every device: steer (-1 left to +1 right), throttle and brake (0 to 1), and whether steering is analog.
-- `LookInput` (look keys, pointer drag, gamepad stick) goes from `InputManager` to `CameraRig` through `main.ts`. `LookControls` runs beside whichever source is active and is disposed with it.
+- `LookInput` (look keys, pointer drag, D-pad, gamepad stick) goes from `InputManager` to `CameraRig` through `main.ts`. `LookControls` runs beside whichever source is active and is disposed with it. In touch mode, look drags must start in the top 60% of the view. D-pad layouts live in the `GamepadInput` profiles.
 - One-shot commands (signals, rewind, camera, gear, HUD) travel as `action` events, so keys, paddles and HUD buttons share one path.
 
 ## Modules
@@ -20,11 +20,14 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
 | `src/controls/` | Stage 1 | One input source per device; `InputManager` mounts exactly one |
 | `src/physics/` | Stage 1 | Bicycle model with understeer, grip limit, weight transfer, self-canceling signals, 5 s rewind |
 | `scripts/build_nordic_cx90.py` | Stage 2 | Blender script that builds and checks `public/models/nordic_cx90.glb` |
-| `src/world/TestGrid.ts` | Stage 1, temporary | Asphalt test area with 50-ft markers |
+| `scripts/bake_bend_tiles.py` | Stage 3 | Bakes OpenStreetMap and elevation data into `public/tiles/` and `cascades_horizon.glb` |
+| `src/world/TileStreamer.ts` | Stage 3 | Loads the 3x3 tiles around the car; answers ground-height queries |
+| `src/world/HorizonRing.ts` | Stage 3 | Sky dome and Cascades skyline that follow the camera |
+| `src/world/navTypes.ts` | Stage 3 | Types for the tile nav files |
 | `src/world/VehicleRig.ts` | Stage 1 | Animates any model that follows the mesh names; includes the placeholder SUV |
 | `src/world/loadVehicleModel.ts` | Stage 2 | Loads a car's `.glb` and frees replaced models |
-| `src/world/CameraRig.ts` | Stage 2 | Chase and cockpit cameras with look-around |
-| `src/world/` streamer, sky-ring, Smart Bubble | Planned | See below |
+| `src/world/CameraRig.ts` | Stage 2 | Chase and cockpit cameras with look-around; head turns follow a smooth spring |
+| `src/world/` Smart Bubble | Planned | See below |
 | `src/rules/` | Planned | Scoring and audio feedback |
 | `src/modes/` | Planned | Tutorial Planner, Guided GPS, Exam GPS, Free Drive, Ghost Instructor |
 | `src/ui/` | Stage 1 (partial) | Mode selector, debug HUD, rewind button |
@@ -39,16 +42,28 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - `Dash_GPS_Screen` is one 16:9 quad with its own material and 0-1 UVs. To draw on it, set a `CanvasTexture` with `flipY = false` and `colorSpace = SRGBColorSpace` as its map.
 - `Dash_Mascot` is optional, so code must handle it being absent. `loadVehicleModel` hides it on load; a Gold score will unlock it later. Leave it out with `INCLUDE_MASCOT = False` in the script.
 
+## World map
+- **Frame:** +X east, +Y up, +Z south. Heading 0 faces south and grows toward east.
+- **Rebuild:** `pip install -r scripts/requirements.txt`, then `python scripts/bake_bend_tiles.py`. Edit the script, never the tiles. Downloads are cached in `scripts/.cache/`; delete it to fetch newer map data.
+- **Expand:** widen `BOUNDS` in the script and rebake. Never change `ORIGIN`, because tile numbers count from it.
+- **Tile meshes:** `Ground`, `Surfaces`, `Roads`, `Markings` and `Buildings`, all vertex-colored. `TileStreamer` gives them shared materials.
+- **Nav files:** a link appears whole in every tile it touches, so merge tiles by link `id`. Controls, crosswalks and signal zones appear once.
+- **Guesses:** OpenStreetMap often omits lane counts, speed limits and turn lanes. Filled-in values have a source of `inferred`, and scoring must not penalize a driver on those alone. Flashing yellow arrows are inferred unless an override confirms them.
+- **Overrides:** `ROUNDABOUT_OVERRIDES` and `STREET_OVERRIDES` correct the map, with a source of `override`. Reed Market & Bond has two lanes. 3rd Street has two through lanes each way, a center left-turn lane and flashing yellow arrows, confirmed by a local driver.
+- **Elevation:** town is flat. Pilot Butte uses real elevations, and overpasses rise 6 m. Height tilts the car and camera but does not affect handling yet.
+- **Horizon:** traced from real elevations, so peaks sit on their true bearings. Heights are exaggerated 1.8x.
+- **License:** the on-screen "© OpenStreetMap contributors" credit is required.
+
 ## Planned systems
-- **Tile streaming:** keep the 3x3 tiles around the car loaded from `public/tiles/`, and dispose of the rest.
-- **Cascades sky-ring:** distant mountain horizon that follows the camera.
 - **Smart Bubble:** traffic and pedestrians exist only near the player, using pooled instances.
 - **Scoring:** every maneuver earns Gold (100%), Green (80%), Yellow (50%) or Red (0%), with Web Audio/TTS feedback.
 - **HUD layers:** three event-driven layers totaling under 15% of the screen, clear of the center windshield.
 
 ## Roadmap
 1. **Stage 1:** playable driving skeleton on a test grid.
-2. **Bend Starter Slice:** one playable district.
-3. **Rules and modes:** DMV scoring, tutorials, GPS modes, Ghost Instructor.
-4. **Expansion:** 3x3 streamed tiles to the full city and Highway 97.
-5. **Release:** GitHub Pages hosting with offline PWA support.
+2. **Stage 2:** Nordic CX90 model and look-around cameras.
+3. **Stage 3, Bend Starter Slice:** streamed tiles from Downtown to Pilot Butte and Reed Market, with nav data.
+4. **Stage 4, rules:** DMV scoring and audio feedback.
+5. **Modes:** Guided and Exam GPS, Ghost Instructor, and the Sketch-to-Spline planner (Stage 6).
+6. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
+7. **Release:** GitHub Pages hosting with offline PWA support.

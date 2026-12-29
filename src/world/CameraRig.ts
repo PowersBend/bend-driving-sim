@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import type { LookInput } from '../controls/types.ts'
 import type { VehicleState } from '../physics/VehiclePhysics.ts'
 import type { VehicleConfig } from '../physics/vehicles.ts'
-import type { VehicleRig } from './VehicleRig.ts'
+import type { GroundPose, VehicleRig } from './VehicleRig.ts'
 
 const CHASE_DISTANCE = 7.5
 const CHASE_HEIGHT = 3
@@ -28,7 +28,9 @@ const SHOULDER_CHECK = 130 * deg
 const HEAD_LIMIT = 170 * deg
 const HEAD_DOWN = -45 * deg
 const HEAD_UP = 30 * deg
-const HEAD_RESPONSE = 9
+/** Spring rate and top speed of a head turn: about 0.3 s to a side window, 0.5 s to look back. */
+const TURN_RATE = 15
+const TURN_MAX_SPEED = 480 * deg
 const DRAG_RESPONSE = 22
 /** How far the head moves toward the middle of the car to see past the seat when looking back. */
 const HEAD_LEAN = 0.2
@@ -47,6 +49,34 @@ function ease(response: number, dt: number): number {
   return 1 - Math.exp(-response * dt)
 }
 
+/** An angle that speeds up and slows down smoothly toward its target, even if the target changes midway. */
+class SmoothTurn {
+  value = 0
+  private speed = 0
+
+  /** Exact critically damped spring, so the motion is the same at any frame rate. */
+  toward(target: number, dt: number): void {
+    const reach = (2 * TURN_MAX_SPEED) / TURN_RATE
+    const gap = THREE.MathUtils.clamp(this.value - target, -reach, reach)
+    const goal = this.value - gap
+    const decay = Math.exp(-TURN_RATE * dt)
+    const step = (this.speed + TURN_RATE * gap) * dt
+    this.speed = (this.speed - TURN_RATE * step) * decay
+    this.value = goal + (gap + step) * decay
+  }
+
+  /** Follows a finger or mouse closely, without the wind-up of a head turn. */
+  follow(target: number, dt: number): void {
+    this.value += (target - this.value) * ease(DRAG_RESPONSE, dt)
+    this.speed = 0
+  }
+
+  set(value: number): void {
+    this.value = value
+    this.speed = 0
+  }
+}
+
 export type CameraView = 'chase' | 'cockpit'
 
 export class CameraRig {
@@ -56,14 +86,14 @@ export class CameraRig {
   private eye: THREE.Vector3
   // Cameras look down -Z but the car faces +Z, so turn around and tip slightly down.
   private eyeTurn = new THREE.Quaternion().setFromEuler(new THREE.Euler(-COCKPIT_TILT, Math.PI, 0, 'YXZ'))
-  private headYaw = 0
-  private headPitch = 0
+  private headYaw = new SmoothTurn()
+  private headPitch = new SmoothTurn()
   private dragYaw = 0
   private dragPitch = 0
   private orbitYaw = 0
   private orbitPitch = 0
-  private viewYaw = 0
-  private viewPitch = 0
+  private viewYaw = new SmoothTurn()
+  private viewPitch = new SmoothTurn()
   private idle = 0
   private locked = false
   private euler = new THREE.Euler(0, 0, 0, 'YXZ')
@@ -75,7 +105,7 @@ export class CameraRig {
 
   toggle(): void {
     this.view = this.view === 'chase' ? 'cockpit' : 'chase'
-    this.headYaw = this.headPitch = this.dragYaw = this.dragPitch = 0
+    this.centerHead()
     this.updateFov()
   }
 
@@ -92,20 +122,28 @@ export class CameraRig {
   /** Recenters both views and jumps the chase camera behind the car, used after a rewind. */
   snap(heading: number): void {
     this.heading = heading
-    this.headYaw = this.headPitch = this.dragYaw = this.dragPitch = 0
-    this.orbitYaw = this.orbitPitch = this.viewYaw = this.viewPitch = 0
+    this.centerHead()
+    this.orbitYaw = this.orbitPitch = 0
+    this.viewYaw.set(0)
+    this.viewPitch.set(0)
   }
 
-  update(state: VehicleState, rig: VehicleRig, look: LookInput, dt: number): void {
+  private centerHead(): void {
+    this.dragYaw = this.dragPitch = 0
+    this.headYaw.set(0)
+    this.headPitch.set(0)
+  }
+
+  update(state: VehicleState, pose: GroundPose, rig: VehicleRig, look: LookInput, dt: number): void {
     this.heading += (state.heading - this.heading) * ease(CHASE_RESPONSE, dt)
     if (this.view === 'cockpit') this.updateCockpit(rig, look, dt)
-    else this.updateChase(state, look, dt)
+    else this.updateChase(state, pose, look, dt)
   }
 
   private updateCockpit(rig: VehicleRig, look: LookInput, dt: number): void {
     let yaw = 0
     let pitch = 0
-    let response = HEAD_RESPONSE
+    let dragged = false
     if (look.dragging) {
       this.dragYaw = THREE.MathUtils.clamp(this.dragYaw - look.dragX * DRAG_SPEED, -HEAD_LIMIT, HEAD_LIMIT)
       this.dragPitch = THREE.MathUtils.clamp(this.dragPitch - look.dragY * DRAG_SPEED, HEAD_DOWN, HEAD_UP)
@@ -118,25 +156,30 @@ export class CameraRig {
     } else if (look.dragging) {
       yaw = this.dragYaw
       pitch = this.dragPitch
-      response = DRAG_RESPONSE
+      dragged = true
     } else {
       yaw = -look.stickX * HEAD_LIMIT
       pitch = THREE.MathUtils.clamp(-look.stickY * -HEAD_DOWN, HEAD_DOWN, HEAD_UP)
     }
-    this.headYaw += (yaw - this.headYaw) * ease(response, dt)
-    this.headPitch += (pitch - this.headPitch) * ease(response, dt)
+    if (dragged) {
+      this.headYaw.follow(yaw, dt)
+      this.headPitch.follow(pitch, dt)
+    } else {
+      this.headYaw.toward(yaw, dt)
+      this.headPitch.toward(pitch, dt)
+    }
 
     rig.root.updateMatrixWorld(true)
-    const behind = THREE.MathUtils.smoothstep(Math.abs(this.headYaw), SIDE_LOOK, HEAD_LIMIT)
+    const behind = THREE.MathUtils.smoothstep(Math.abs(this.headYaw.value), SIDE_LOOK, HEAD_LIMIT)
     this.camera.position.copy(this.eye)
     this.camera.position.x -= Math.sign(this.eye.x) * HEAD_LEAN * behind
     this.camera.position.applyMatrix4(rig.sprung.matrixWorld)
     // Turn the head about the car's up axis first, then tip it.
-    this.headTurn.setFromEuler(this.euler.set(-this.headPitch, this.headYaw, 0))
+    this.headTurn.setFromEuler(this.euler.set(-this.headPitch.value, this.headYaw.value, 0))
     rig.sprung.getWorldQuaternion(this.camera.quaternion).multiply(this.headTurn).multiply(this.eyeTurn)
   }
 
-  private updateChase(state: VehicleState, look: LookInput, dt: number): void {
+  private updateChase(state: VehicleState, pose: GroundPose, look: LookInput, dt: number): void {
     const stick = look.stickX !== 0 || look.stickY !== 0
     if (look.dragging || stick) {
       this.idle = 0
@@ -156,19 +199,23 @@ export class CameraRig {
 
     // Look keys borrow the view; releasing them goes back to the chosen orbit.
     const glancing = look.left || look.right || look.back
-    const follow = ease(look.dragging || stick ? DRAG_RESPONSE : HEAD_RESPONSE, dt)
+    const move = !glancing && (look.dragging || stick) ? 'follow' : 'toward'
     const yaw = glancing ? this.keyYaw(look, true) : this.orbitYaw
-    this.viewYaw = wrap(this.viewYaw + wrap(yaw - this.viewYaw) * follow)
-    this.viewPitch += ((glancing ? 0 : this.orbitPitch) - this.viewPitch) * follow
+    this.viewYaw[move](this.viewYaw.value + wrap(yaw - this.viewYaw.value), dt)
+    this.viewYaw.value = wrap(this.viewYaw.value)
+    this.viewPitch[move](glancing ? 0 : this.orbitPitch, dt)
 
-    const angle = this.heading + this.viewYaw
-    const elevation = CHASE_ELEVATION - this.viewPitch
+    const angle = this.heading + this.viewYaw.value
+    const elevation = CHASE_ELEVATION - this.viewPitch.value
     const flat = CHASE_RADIUS * Math.cos(elevation)
+    // Follow the slope of the road so hills do not swallow the camera.
+    const rise = Math.tan(pose.slope)
+    const pivot = pose.y + CHASE_PIVOT_HEIGHT
     this.camera.position.set(state.x - Math.sin(angle) * flat,
-      CHASE_PIVOT_HEIGHT + CHASE_RADIUS * Math.sin(elevation), state.z - Math.cos(angle) * flat)
+      pivot - Math.cos(angle - state.heading) * flat * rise + CHASE_RADIUS * Math.sin(elevation), state.z - Math.cos(angle) * flat)
     // Aim ahead of the car from behind, and at the car itself from the sides and front.
-    const ahead = CHASE_LOOK_AHEAD * Math.max(0, Math.cos(this.viewYaw))
-    this.camera.lookAt(state.x + Math.sin(this.heading) * ahead, CHASE_PIVOT_HEIGHT,
+    const ahead = CHASE_LOOK_AHEAD * Math.max(0, Math.cos(this.viewYaw.value))
+    this.camera.lookAt(state.x + Math.sin(this.heading) * ahead, pivot + ahead * rise,
       state.z + Math.cos(this.heading) * ahead)
   }
 

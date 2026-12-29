@@ -45,7 +45,7 @@ export class InputManager {
     this.mode = mode
     if (!mode) return
 
-    this.lookControls = new LookControls(this.view)
+    this.lookControls = new LookControls(this.view, mode === 'touch')
     window.addEventListener('keydown', this.onActionKey)
     if (mode === 'keyboard') this.source = new KeyboardInput()
     else if (mode === 'touch') this.source = new TouchInput(this.touchParent, this.bus)
@@ -53,7 +53,7 @@ export class InputManager {
   }
 
   update(dt: number): void {
-    this.lookControls?.update(dt, this.look)
+    this.lookControls?.update(this.look)
     this.source?.update(dt, this.drive, this.look)
   }
 

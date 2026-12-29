@@ -3,23 +3,23 @@ import type { LookInput } from './types.ts'
 type Direction = 'left' | 'right' | 'back'
 
 const KEYS: Record<string, Direction> = { KeyZ: 'left', KeyX: 'right', KeyB: 'back' }
-/** A press shorter than this is a tap, which holds the glance for GLANCE_TIME (seconds). */
-const TAP_TIME = 0.25
-const GLANCE_TIME = 0.9
+/** In touch mode, look drags start in this top part of the view, clear of the pedals and steering. */
+const TOUCH_ZONE = 0.6
 
 /** Look keys and pointer drag on the 3D view. Works alongside every control mode. */
 export class LookControls {
   private view: HTMLElement
-  private heldFor = new Map<Direction, number>()
-  private glance = new Map<Direction, number>()
+  private touchMode: boolean
+  private held = new Set<Direction>()
   private pointer: number | null = null
   private lastX = 0
   private lastY = 0
   private dragX = 0
   private dragY = 0
 
-  constructor(view: HTMLElement) {
+  constructor(view: HTMLElement, touchMode: boolean) {
     this.view = view
+    this.touchMode = touchMode
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
     window.addEventListener('blur', this.onBlur)
@@ -29,15 +29,10 @@ export class LookControls {
     view.addEventListener('contextmenu', this.onContextMenu)
   }
 
-  update(dt: number, out: LookInput): void {
-    for (const [direction, time] of this.heldFor) this.heldFor.set(direction, time + dt)
-    for (const [direction, left] of this.glance) {
-      if (left <= dt) this.glance.delete(direction)
-      else this.glance.set(direction, left - dt)
-    }
-    out.left = this.isActive('left')
-    out.right = this.isActive('right')
-    out.back = this.isActive('back')
+  update(out: LookInput): void {
+    out.left = this.held.has('left')
+    out.right = this.held.has('right')
+    out.back = this.held.has('back')
     out.dragging = this.pointer !== null
     out.dragX = this.dragX
     out.dragY = this.dragY
@@ -60,34 +55,28 @@ export class LookControls {
     }
   }
 
-  private isActive(direction: Direction): boolean {
-    return this.heldFor.has(direction) || this.glance.has(direction)
-  }
-
   private onKeyDown = (e: KeyboardEvent): void => {
     const direction = KEYS[e.code]
     if (!direction || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
-    // A new look replaces any glance still being held from an earlier tap.
-    this.glance.clear()
-    this.heldFor.set(direction, 0)
+    this.held.add(direction)
   }
 
   private onKeyUp = (e: KeyboardEvent): void => {
     const direction = KEYS[e.code]
-    const time = direction && this.heldFor.get(direction)
-    if (time === undefined) return
-    this.heldFor.delete(direction)
-    if (time < TAP_TIME) this.glance.set(direction, GLANCE_TIME)
+    if (direction) this.held.delete(direction)
   }
 
   private onBlur = (): void => {
-    this.heldFor.clear()
-    this.glance.clear()
+    this.held.clear()
   }
 
   private onPointerDown = (e: PointerEvent): void => {
     // Left or right mouse button, or the first finger. Other fingers stay free for pedals.
     if (this.pointer !== null || (e.button !== 0 && e.button !== 2)) return
+    if (this.touchMode && e.pointerType === 'touch') {
+      const { top, height } = this.view.getBoundingClientRect()
+      if (e.clientY - top > height * TOUCH_ZONE) return
+    }
     e.preventDefault()
     this.view.setPointerCapture(e.pointerId)
     this.pointer = e.pointerId
