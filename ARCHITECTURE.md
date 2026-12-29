@@ -7,6 +7,9 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
         +---- action events ----+              +--telemetry event--> ui/ (later: rules/, modes/)
                                 v
                      events.ts <--> main.ts (wiring)
+
+world/TrafficManager, PedestrianManager --TrafficQuery, PedestrianQuery--> rules/ (yielding)
+modes/TextbookDriverAI --DriveInput--> its own VehiclePhysics
 ```
 - Physics runs at a fixed 120 Hz. Rendering interpolates between the last two states, so handling does not depend on frame rate.
 - `DriveInput` is the same for every device: steer (-1 left to +1 right), throttle and brake (0 to 1), and whether steering is analog.
@@ -29,15 +32,20 @@ controls/InputManager --DriveInput--> physics/VehiclePhysics --VehicleState--> w
 | `src/world/VehicleRig.ts` | Stage 1 | Animates any model that follows the mesh names; includes the placeholder SUV |
 | `src/world/loadVehicleModel.ts` | Stage 2 | Loads a car's `.glb` and frees replaced models |
 | `src/world/CameraRig.ts` | Stage 2 | Chase and cockpit cameras with look-around; head turns follow a smooth spring |
-| `src/world/` Smart Bubble | Planned | See below |
+| `src/physics/buildingCollision.ts` | Stage 5 | Pushes the car out of building outlines and slides it along walls |
+| `src/world/laneGraph.ts` | Stage 5 | Which lanes lead where; drivable paths shared by traffic and the ghost |
+| `src/world/TrafficManager.ts` | Stage 5 | Smart Bubble cars and cyclists, instanced; answers right-of-way questions. Shapes are in `trafficModels.ts` |
+| `src/world/PedestrianManager.ts` | Stage 5 | Sidewalk walkers and crosswalk crossers, instanced |
+| `src/world/sidewalks.ts` | Stage 5 | Which stretches of sidewalk are clear of every street, and which crosswalks are at an intersection |
 | `src/world/signalPhases.ts` | Stage 4 | Signal timing as a pure function of time, shared by the lights and the rules |
 | `src/world/IntersectionProps.ts` | Stage 4 | Instanced stop signs, yield signs and signal heads for the loaded tiles |
 | `src/rules/OregonRulesEngine.ts` | Stage 4 | Follows the car through junctions, roundabouts and lanes, and emits `score` |
 | `src/rules/rules.ts` | Stage 4 | Tier thresholds and ORS citations |
 | `src/rules/RoadContext.ts` | Stage 4 | Nav data near the car, indexed for the rules |
 | `src/rules/InstructorFeedback.ts` | Stage 4 | Synthesized relay clicks and chimes, spoken tips, mascot unlock |
-| `src/modes/` | Planned | Tutorial Planner, Guided GPS, Exam GPS, Free Drive, Ghost Instructor |
-| `src/ui/` | Stage 1 (partial) | Controls panel, debug HUD, rewind button, city map (`CityMap.ts`), score toast (`ScoreToast.ts`) |
+| `src/modes/TextbookDriverAI.ts` | Stage 5 | Ghost instructor (`G`); drawn with `world/ghostModel.ts` |
+| `src/modes/` | Planned | Tutorial Planner, Guided GPS, Exam GPS, Free Drive |
+| `src/ui/` | Stage 1 (partial) | Controls panel, debug HUD, rewind and demo buttons, city map (`CityMap.ts`), score toast (`ScoreToast.ts`) |
 
 ## City map
 - `M` or the Map button opens it. Driving pauses and nothing is rendered behind it. It is a user-opened overlay, so the HUD coverage limit does not apply.
@@ -60,7 +68,9 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - **Rebuild:** `pip install -r scripts/requirements.txt`, then `python scripts/bake_bend_tiles.py`. Edit the script, never the tiles. Downloads are cached in `scripts/.cache/`; delete it to fetch newer map data.
 - **Expand:** widen `BOUNDS` in the script and rebake. Never change `ORIGIN`, because tile numbers count from it.
 - **Tile meshes:** `Ground`, `Surfaces`, `Roads`, `Markings` and `Buildings`, all vertex-colored. `TileStreamer` gives them shared materials.
-- **Nav files:** a link appears whole in every tile it touches, so merge tiles by link `id`. Controls, crosswalks and signal zones appear once.
+- **Nav files:** a link appears whole in every tile it touches, so merge tiles by link `id`. Controls, crosswalks, signal zones and building outlines appear once.
+- **Crosswalks:** mapped ones, plus an unmarked one on each street leg of a junction that has none and is crossed by a differently named street, since Oregon law puts a crosswalk at every intersection. The added ones never move a stop line.
+- **Building outlines:** the walls as drawn, simplified. Open canopies (`building=roof`) are left out, so they can be driven under.
 - **Guesses:** OpenStreetMap often omits lane counts, speed limits and turn lanes. Filled-in values have a source of `inferred`, and scoring must not penalize a driver on those alone. Flashing yellow arrows are inferred unless an override confirms them.
 - **Overrides:** `ROUNDABOUT_OVERRIDES` and `STREET_OVERRIDES` correct the map, with a source of `override`. Reed Market & Bond has two lanes. 3rd Street has two through lanes each way, a center left-turn lane and flashing yellow arrows, confirmed by a local driver.
 - **Elevation:** town is flat. Pilot Butte uses real elevations, and overpasses rise 6 m. Height tilts the car and camera but does not affect handling yet.
@@ -72,11 +82,26 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - **Signals:** 90-130 ft is Gold, 50-200 ft is Green, and any other matching signal is Yellow. No signal, or one that starts mid-turn, is Red. The law asks for at least 100 ft, so the coach says so below that. If the last turn left under 90 ft of road, the thresholds scale to the room there was.
 - **Stops:** judged from 6 m before the line to 3 m past it. Any roll under 5 mph is Yellow. Turning on red after a stop is legal (ORS 811.360): right, or left onto a one-way street.
 - **Not graded:** turns into driveways and parking lots, and lane changes on roads whose lanes are inferred. Inferred signals and arrows never score Red.
-- **Yielding** needs a `TrafficQuery`, passed to `OregonRulesEngine`. Until Smart Bubble traffic provides one, flashing yellow turns are not graded, and roundabouts are graded on the exit signal only.
+- **Yielding:** `TrafficManager` is the `TrafficQuery` and `PedestrianManager` the `PedestrianQuery` passed to `OregonRulesEngine`. Without them, flashing yellow turns and crosswalks are not graded, and roundabouts are graded on the exit signal only.
+- **Crosswalks (ORS 811.028):** someone counts when in the car's lane or the one beside it, or within 6 ft when turning at a pedestrian signal. The far side of a safety island does not count. Someone who steps out too late to stop for is not graded.
 - **Tests:** `npm test`. They drive a synthetic crossroads and the baked Reed Market & Bond roundabout.
 
+## Smart Bubble
+- Cars and cyclists live within 350 m of the player, pedestrians within about 170 m. All are instanced and step at 60 Hz, on the signal clock.
+- Traffic Density in the Controls panel sets the vehicles: Off, Light or Bend Rush. Pedestrians stay on at every setting, for crosswalk practice.
+- Traffic brakes for the player and never collides with them. Pedestrians wait, hold or step back rather than be run over.
+- Walkers stay on sidewalk stretches that touch no street pavement, and turn back at corners. Driveways and alleys do not interrupt a sidewalk.
+- People cross only at street intersections, so painted mid-block crosswalks stay empty. They pause 1.5 to 3 s at the curb, then need every moving car to have room to stop. At signals they also wait for a green on the traffic alongside.
+- Traffic follows lanes chosen one junction ahead, and does not change lanes mid-block.
+- Rewind restores traffic and pedestrians from snapshots taken ten times a second.
+
+## Building collision
+`VehiclePhysics.collider` checks the car's corners against outlines, and outline corners against the car. A squarer hit than about 60 degrees stops the car; a shallower one turns it along the wall. If no push frees it, it returns to its last clear pose, so it cannot wedge.
+
+## Ghost instructor
+It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and is never graded or collided with. A test has the rules engine grade it across the baked map and expects all Gold, so a change to the rules or the lane paths shows up there.
+
 ## Planned systems
-- **Smart Bubble:** traffic and pedestrians exist only near the player, using pooled instances.
 - **HUD layers:** three event-driven layers totaling under 15% of the screen, clear of the center windshield.
 
 ## Roadmap
@@ -84,6 +109,7 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 2. **Stage 2:** Nordic CX90 model and look-around cameras.
 3. **Stage 3, Bend Starter Slice:** streamed tiles from Downtown to Pilot Butte and Reed Market, with nav data.
 4. **Stage 4, rules:** DMV scoring and audio feedback.
-5. **Modes:** Guided and Exam GPS, Ghost Instructor, and the Sketch-to-Spline planner (Stage 6).
-6. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
-7. **Release:** GitHub Pages hosting with offline PWA support.
+5. **Stage 5, a living town:** traffic, cyclists, pedestrians, solid buildings and the Ghost Instructor.
+6. **Stage 6, modes:** Guided and Exam GPS, and the Sketch-to-Spline planner.
+7. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
+8. **Release:** GitHub Pages hosting with offline PWA support.

@@ -1,5 +1,5 @@
 import type { ControlMode } from '../controls/types.ts'
-import type { EventBus, FeedbackSettings } from '../events.ts'
+import type { EventBus, FeedbackSettings, TrafficDensity } from '../events.ts'
 
 const MODES: { mode: ControlMode; title: string; detail: string }[] = [
   { mode: 'keyboard', title: 'PC Keyboard', detail: 'W / S gas and brake, A / D steer, or arrows' },
@@ -12,7 +12,13 @@ const FEEDBACK: { key: keyof FeedbackSettings; label: string }[] = [
   { key: 'voice', label: 'Voice' },
 ]
 
-/** The Controls button and its small panel: control modes, sound switches and the key legend. Driving continues while it is open. */
+const DENSITIES: { density: TrafficDensity; label: string }[] = [
+  { density: 'off', label: 'Off' },
+  { density: 'light', label: 'Light' },
+  { density: 'rush', label: 'Bend Rush' },
+]
+
+/** The Controls button and its small panel: control modes, traffic, sound switches and the key legend. Driving continues while it is open. */
 export class ModeSelector {
   private button = document.createElement('button')
   private panel = document.createElement('div')
@@ -49,6 +55,26 @@ export class ModeSelector {
       this.options.set(mode, option)
       this.panel.append(option)
     }
+    const traffic = document.createElement('div')
+    traffic.className = 'density-row'
+    traffic.setAttribute('role', 'group')
+    traffic.setAttribute('aria-label', 'Traffic density')
+    const heading = document.createElement('span')
+    heading.textContent = 'Traffic'
+    traffic.append(heading)
+    for (const { density, label } of DENSITIES) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'mode-option'
+      button.textContent = label
+      button.addEventListener('click', () => {
+        button.blur()
+        bus.emit('densitySelected', density)
+      })
+      bus.on('densityChanged', (chosen) => button.setAttribute('aria-pressed', String(chosen === density)))
+      traffic.append(button)
+    }
+    this.panel.append(traffic)
     const switches = document.createElement('div')
     switches.className = 'feedback-row'
     for (const { key, label } of FEEDBACK) {
@@ -73,6 +99,7 @@ export class ModeSelector {
       <kbd>F</kbd> Drive / Reverse (when stopped)<br>
       <kbd>R</kbd> rewind 5 seconds &nbsp; <kbd>M</kbd> map<br>
       <kbd>C</kbd> camera &nbsp; <kbd>H</kbd> debug panel<br>
+      <kbd>G</kbd> watch the textbook demo<br>
       <kbd>Z</kbd> / <kbd>X</kbd> look left / right<br>
       <kbd>B</kbd> look back (with Z or X: blind spot)<br>
       Drag to look around (touch: upper screen)<br>

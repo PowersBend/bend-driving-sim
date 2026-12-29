@@ -11,6 +11,7 @@ export type Action =
   | 'toggleGear'
   | 'toggleDebugHud'
   | 'toggleMap'
+  | 'ghostDemo'
 
 export interface Telemetry {
   speedMph: number
@@ -40,7 +41,7 @@ export interface MapView {
 }
 
 export type ScoreTier = 'gold' | 'green' | 'yellow' | 'red'
-export type ScoreRule = 'turnSignal' | 'laneChange' | 'stopSign' | 'redLight' | 'roundabout' | 'flashingYellow'
+export type ScoreRule = 'turnSignal' | 'laneChange' | 'stopSign' | 'redLight' | 'roundabout' | 'flashingYellow' | 'crosswalk'
 
 /** One graded maneuver. */
 export interface ScoreEvent {
@@ -58,6 +59,8 @@ export interface ScoreEvent {
   average: number
   count: number
 }
+
+export type TrafficDensity = 'off' | 'light' | 'rush'
 
 export interface FeedbackSettings {
   sound: boolean
@@ -80,6 +83,15 @@ interface EventMap {
   feedbackToggled: keyof FeedbackSettings
   feedbackChanged: FeedbackSettings
   mascotUnlocked: void
+  /** The car touched a building, this fast into the wall (m/s). */
+  bumped: number
+  /** The driver picked how busy the streets are. */
+  densitySelected: TrafficDensity
+  densityChanged: TrafficDensity
+  /** The ghost instructor started or finished a demonstration. */
+  demoChanged: boolean
+  /** A line from the ghost instructor, shown and read aloud. */
+  coach: string
 }
 
 type Handler<K extends keyof EventMap> = (payload: EventMap[K]) => void
@@ -97,6 +109,11 @@ export class EventBus {
     feedbackToggled: new Set(),
     feedbackChanged: new Set(),
     mascotUnlocked: new Set(),
+    bumped: new Set(),
+    densitySelected: new Set(),
+    densityChanged: new Set(),
+    demoChanged: new Set(),
+    coach: new Set(),
   }
 
   on<K extends keyof EventMap>(event: K, handler: Handler<K>): void {

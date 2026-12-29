@@ -1,4 +1,5 @@
 import type { DriveInput } from '../controls/types.ts'
+import type { BuildingCollider } from './buildingCollision.ts'
 import { RewindBuffer } from './RewindBuffer.ts'
 import type { VehicleConfig } from './vehicles.ts'
 
@@ -72,6 +73,9 @@ export class VehiclePhysics {
     pitch: 0, pitchRate: 0, roll: 0, rollRate: 0, wheelSpin: 0,
     gear: 'D', signal: 'off', signalArmed: false, signalClock: 0,
   }
+  /** Set by the world wiring; without it the car drives through everything. */
+  collider: BuildingCollider | null = null
+  private before = { x: 0, z: 0, heading: 0, speed: 0 }
   private history = new RewindBuffer<VehicleState>(Math.round(REWIND_SECONDS / PHYSICS_DT))
 
   constructor(config: VehicleConfig) {
@@ -88,7 +92,10 @@ export class VehiclePhysics {
     const dt = PHYSICS_DT
     this.stepSteering(input, dt)
     const accel = this.stepSpeed(input, dt)
+    const { x, z, heading, speed } = this.state
+    Object.assign(this.before, { x, z, heading, speed })
     this.stepMotion(dt)
+    this.collider?.resolve(this.state, this.before, this.config.length, this.config.width, dt)
     this.stepBody(accel, dt)
     this.stepSignal(dt)
   }

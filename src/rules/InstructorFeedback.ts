@@ -43,6 +43,11 @@ export class InstructorFeedback {
       }
     })
     bus.on('scoresRewound', () => this.hush())
+    bus.on('bumped', (speed) => this.thud(speed))
+    bus.on('coach', (line) => this.say(line))
+    bus.on('demoChanged', (active) => {
+      if (!active) this.hush()
+    })
     bus.on('feedbackToggled', (key) => {
       this.settings = { ...this.settings, [key]: !this.settings[key] }
       save(SETTINGS_KEY, this.settings)
@@ -82,6 +87,30 @@ export class InstructorFeedback {
     level.gain.value = on ? 0.9 : 0.7
     noise.connect(body).connect(level).connect(output!)
     noise.start()
+  }
+
+  /** A soft, low bump: a falling tone under a little muffled noise, louder for harder hits. */
+  private thud(speed: number): void {
+    if (!this.ready()) return
+    const audio = this.audio!
+    const now = audio.currentTime
+    const level = audio.createGain()
+    level.gain.setValueAtTime(Math.min(0.8, 0.25 + speed * 0.08), now)
+    level.gain.exponentialRampToValueAtTime(0.001, now + 0.28)
+    level.connect(this.output!)
+    const tone = audio.createOscillator()
+    tone.frequency.setValueAtTime(90, now)
+    tone.frequency.exponentialRampToValueAtTime(38, now + 0.25)
+    tone.connect(level)
+    tone.start(now)
+    tone.stop(now + 0.3)
+    const noise = audio.createBufferSource()
+    noise.buffer = this.click
+    const muffle = audio.createBiquadFilter()
+    muffle.type = 'lowpass'
+    muffle.frequency.value = 320
+    noise.connect(muffle).connect(level)
+    noise.start(now)
   }
 
   private chime(tier: ScoreTier): void {

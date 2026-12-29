@@ -1,7 +1,7 @@
 import type { EventBus, ScoreRule, ScoreTier } from '../events.ts'
 import { RewindBuffer } from '../physics/RewindBuffer.ts'
 import { PHYSICS_DT, REWIND_SECONDS, type SignalState } from '../physics/VehiclePhysics.ts'
-import type { NavApproach, TileNav } from '../world/navTypes.ts'
+import type { NavApproach, NavCrosswalk, TileNav } from '../world/navTypes.ts'
 import { leftLight, throughLight, type LeftLight, type Light } from '../world/signalPhases.ts'
 import { ahead, angle, linedUp, RoadContext, type ApproachLine, type Ring, type ZoneLine } from './RoadContext.ts'
 import { FEET, GOLD_HOLD, gradeExit, gradeSignal, gradeStop, GREEN_HOLD, RULES, STOPPED, TIER_PERCENT } from './rules.ts'
@@ -20,6 +20,11 @@ export interface DriverSample {
 export interface TrafficQuery {
   /** Would entering now cut off someone with the right of way? */
   conflict(approach: NavApproach, movement: 'cross' | 'enterRoundabout' | 'turnLeft' | 'turnOnRed'): boolean
+}
+
+/** Who is in a roadway right now. Smart Bubble pedestrians provide it. */
+export interface PedestrianQuery {
+  crossing(): readonly { x: number; z: number; walk: NavCrosswalk | null }[]
 }
 
 type Side = 'left' | 'right'
@@ -45,6 +50,17 @@ const LANE_ARRIVED = 1
 /** Lanes and roundabouts need checking less often than lines. */
 const SLOW_STEPS = 6
 const FOCUS_SECONDS = 0.25
+/** Meters from the middle of a crosswalk to the edge a car should stop behind. */
+const WALK_HALF = 1.5
+/** A pedestrian counts within the car's lane and the one beside it (ORS 811.028(1)(b)). */
+const ADJACENT_REACH = 4.95
+/** Turning at a pedestrian signal, within six feet of the lane turned into (ORS 811.028(1)(b)(E)). */
+const SIGNAL_TURN_REACH = 1.65 + 6 * FEET
+const WALK_WATCH = 25
+/** A car this far onto the crosswalk has gone through it rather than stopped at it. */
+const WALK_DEPTH = 1.2
+/** Braking harder than this is not asked of anyone, so someone stepping out that late is not graded. */
+const WALK_DECEL = 7
 
 /** Everything being tracked. Flat, so it rewinds through the same buffer type as physics. */
 const freshState = () => ({
@@ -91,6 +107,12 @@ const freshState = () => ({
   /** Meters between signaling right and leaving; NaN for no signal. */
   exitLead: NaN,
 
+  // The crosswalk with someone in it.
+  walk: null as NavCrosswalk | null,
+  walkHold: 0,
+  walkInside: false,
+  walkDone: '',
+
   linkId: '',
   laneId: '',
   laneOdo: 0,
@@ -106,6 +128,7 @@ export class OregonRulesEngine {
   private bus: EventBus
   private road = new RoadContext()
   private traffic: TrafficQuery | null
+  private pedestrians: PedestrianQuery | null
   private toFront: number
   private state = freshState()
   private history = new RewindBuffer<ReturnType<typeof freshState>>(Math.round(REWIND_SECONDS / PHYSICS_DT))
@@ -114,7 +137,9 @@ export class OregonRulesEngine {
   private steps = 0
 
   /** Without traffic, yielding is not graded: there is nobody to yield to. */
-  constructor(bus: EventBus, vehicleLength: number, traffic: TrafficQuery | null = null) {
+  constructor(bus: EventBus, vehicleLength: number, traffic: TrafficQuery | null = null,
+    pedestrians: PedestrianQuery | null = null) {
+    this.pedestrians = pedestrians
     this.bus = bus
     this.toFront = vehicleLength / 2
     this.traffic = traffic
@@ -165,6 +190,7 @@ export class OregonRulesEngine {
     const x = car.x + Math.sin(car.heading) * this.toFront
     const z = car.z + Math.cos(car.heading) * this.toFront
     this.trackLine(car, x, z, dt)
+    this.trackWalk(car, x, z, dt)
     if (car.speed > 0 && s.frontX === s.frontX) this.trackEntries(car, x, z)
     if (s.crossing) this.trackTurn(car)
     if (++this.steps % SLOW_STEPS === 0) {
@@ -286,6 +312,89 @@ export class OregonRulesEngine {
     if (s.bestHold >= GOLD_HOLD && s.bestHoldBehind >= GOLD_HOLD) {
       this.score('redLight', 'gold', 'Waited for green', 'You stopped behind the line and waited for green. Oregon Gold!')
     } else if (s.bestHold >= GREEN_HOLD) this.scoreShortStop('redLight')
+  }
+
+  // -- crosswalks
+
+  /** Is anyone in this crosswalk where the driver must wait for them? */
+  private someoneIn(walk: NavCrosswalk, car: DriverSample): boolean {
+    const s = this.state
+    const sin = Math.sin(car.heading)
+    const cos = Math.cos(car.heading)
+    const turning = (s.crossing && s.turn !== 'off') || s.odometer - s.lastTurnOdo < 20
+    const reach = turning && walk.signalized ? SIGNAL_TURN_REACH : ADJACENT_REACH
+    // Right of the middle of the road, seen along the crosswalk's own heading.
+    const across = (x: number, z: number) =>
+      -(x - walk.position[0]) * Math.cos(walk.heading) + (z - walk.position[2]) * Math.sin(walk.heading)
+    return this.pedestrians!.crossing().some((p) => {
+      if (p.walk?.id !== walk.id) return false
+      // Past a safety island, the far half of the road does not count (ORS 811.028(3)(a)).
+      if (walk.island && across(p.x, p.z) * across(car.x, car.z) < 0 && Math.abs(across(p.x, p.z)) > 0.5) return false
+      return Math.abs((p.x - car.x) * cos - (p.z - car.z) * sin) < reach
+    })
+  }
+
+  /** Meters from the front bumper to the near edge of a crosswalk, or NaN if the car is not driving over it. */
+  private walkGap(walk: NavCrosswalk, car: DriverSample, x: number, z: number): number {
+    if (Math.abs(Math.cos(car.heading - walk.heading)) < 0.75) return NaN
+    const sin = Math.sin(car.heading)
+    const cos = Math.cos(car.heading)
+    const dx = walk.position[0] - x
+    const dz = walk.position[2] - z
+    if (Math.abs(dx * cos - dz * sin) > walk.width / 2 + 1) return NaN
+    return dx * sin + dz * cos - WALK_HALF
+  }
+
+  private trackWalk(car: DriverSample, x: number, z: number, dt: number): void {
+    const s = this.state
+    if (!this.pedestrians || car.speed < -STOPPED) return
+    const speed = Math.abs(car.speed)
+    if (!s.walk) {
+      for (const p of this.pedestrians.crossing()) {
+        const walk = p.walk
+        if (!walk || walk.id === s.walkDone) continue
+        const gap = this.walkGap(walk, car, x, z)
+        if (!(gap > 0 && gap < WALK_WATCH && gap >= (speed * speed) / (2 * WALK_DECEL)) || !this.someoneIn(walk, car)) continue
+        s.walk = walk
+        s.walkHold = 0
+        s.walkInside = false
+        break
+      }
+      if (!s.walk) return
+    }
+
+    const walk = s.walk
+    const gap = this.walkGap(walk, car, x, z)
+    if (!(gap < WALK_WATCH + 2 && gap > -8)) {
+      s.walk = null
+      return
+    }
+    const waitFor = this.someoneIn(walk, car)
+    if (speed < STOPPED) {
+      if (!waitFor) return
+      s.walkHold += dt
+      if (gap < -0.3) s.walkInside = true
+      return
+    }
+    if (waitFor) {
+      // Creeping up to the line is fine; going onto the crosswalk is not.
+      if (gap >= -WALK_DEPTH || speed < 0.3) return
+      if (s.walkHold >= GREEN_HOLD) {
+        this.score('crosswalk', 'red', 'Did not stay stopped', 'Tip: Stay stopped until the person has cleared your lane and the lane beside it.')
+      } else {
+        this.score('crosswalk', 'red', 'Did not stop for a pedestrian', 'Tip: Every Oregon intersection has a crosswalk. Stop and wait for anyone in it.', speedText(speed))
+      }
+    } else if (s.walkHold >= GREEN_HOLD) {
+      if (s.walkInside) this.score('crosswalk', 'yellow', 'Stopped in the crosswalk', 'Tip: Stop with your front bumper behind the crosswalk, not on it.')
+      else if (s.walkHold >= GOLD_HOLD) this.score('crosswalk', 'gold', 'Waited for the pedestrian', 'You stopped behind the crosswalk until they cleared. Oregon Gold!', holdText(s.walkHold))
+      else this.score('crosswalk', 'green', 'Brief stop for a pedestrian', 'Good. Make it a full stop, and be sure they have cleared.', holdText(s.walkHold))
+    } else {
+      // They were gone before the car had to stop.
+      s.walk = null
+      return
+    }
+    s.walkDone = walk.id
+    s.walk = null
   }
 
   // -- turns and roundabout entries

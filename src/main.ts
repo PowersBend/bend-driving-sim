@@ -4,12 +4,15 @@ import { autoDetectMode } from './controls/detectMode.ts'
 import { describeGamepad } from './controls/GamepadInput.ts'
 import { InputManager } from './controls/InputManager.ts'
 import type { ControlMode } from './controls/types.ts'
-import { EventBus, type SpawnPoint } from './events.ts'
+import { EventBus, type SpawnPoint, type TrafficDensity } from './events.ts'
+import { TextbookDriverAI } from './modes/TextbookDriverAI.ts'
+import { BuildingCollider } from './physics/buildingCollision.ts'
 import { PHYSICS_DT, VehiclePhysics, type VehicleState } from './physics/VehiclePhysics.ts'
 import { DEFAULT_VEHICLE } from './physics/vehicles.ts'
 import { InstructorFeedback } from './rules/InstructorFeedback.ts'
 import { OregonRulesEngine } from './rules/OregonRulesEngine.ts'
 import { DebugHud } from './ui/DebugHud.ts'
+import { DemoButton } from './ui/DemoButton.ts'
 import { ModeSelector } from './ui/ModeSelector.ts'
 import { RewindButton } from './ui/RewindButton.ts'
 import { ScoreToast } from './ui/ScoreToast.ts'
@@ -18,6 +21,9 @@ import { CameraRig } from './world/CameraRig.ts'
 import { loadCityMap } from './world/cityMap.ts'
 import { disposeModel, loadVehicleModel } from './world/loadVehicleModel.ts'
 import { createPlaceholderModel } from './world/placeholderModel.ts'
+import { ghostModel } from './world/ghostModel.ts'
+import { PedestrianManager } from './world/PedestrianManager.ts'
+import { TrafficManager, type Obstacle } from './world/TrafficManager.ts'
 import { HorizonRing } from './world/HorizonRing.ts'
 import { IntersectionProps } from './world/IntersectionProps.ts'
 import { TileStreamer } from './world/TileStreamer.ts'
@@ -31,6 +37,9 @@ const HAZE = 0xc3d5e2
 const SUN_OFFSET = new THREE.Vector3(-55, 105, 80)
 const SHADOW_RANGE = 70
 const SHADOW_MAP = 2048
+/** Traffic and pedestrians move every other physics step. */
+const BUBBLE_DT = 2 * PHYSICS_DT
+const DENSITY_KEY = 'bend-sim.traffic'
 
 const canvas = document.querySelector<HTMLCanvasElement>('#scene')!
 const ui = document.querySelector<HTMLElement>('#ui')!
@@ -60,15 +69,40 @@ const input = new InputManager(ui, canvas, bus)
 const tiles = new TileStreamer()
 const horizon = new HorizonRing()
 const props = new IntersectionProps()
-const rules = new OregonRulesEngine(bus, DEFAULT_VEHICLE.length)
+const collider = new BuildingCollider()
+physics.collider = collider
+const traffic = new TrafficManager()
+const pedestrians = new PedestrianManager()
+traffic.crossingBusy = (walk) => pedestrians.blocking(walk)
+const rules = new OregonRulesEngine(bus, DEFAULT_VEHICLE.length, traffic, pedestrians)
+const ghost = new TextbookDriverAI(bus, DEFAULT_VEHICLE, {
+  conflict: (approach, movement) => traffic.conflict(approach, movement),
+  get vehicles() {
+    return traffic.vehicles
+  },
+  crossingBusy: (walk) => pedestrians.blocking(walk),
+})
+/** The player's car as the others see it. */
+const playerCar: Obstacle = {
+  x: 0, z: 0, heading: 0, speed: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width,
+}
+let bubbleSteps = 0
 let navVersion = 0
 let mascotUnlocked = false
 // The simple box SUV stands in until the real model arrives, and stays if it cannot load.
 let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICLE)
+let ghostRig = new VehicleRig(ghostModel(createPlaceholderModel(DEFAULT_VEHICLE)), DEFAULT_VEHICLE)
+ghostRig.root.visible = false
 const cameras = new CameraRig(DEFAULT_VEHICLE)
-scene.add(horizon.group, tiles.group, props.group, rig.root)
+scene.add(horizon.group, tiles.group, props.group, traffic.group, pedestrians.group, rig.root, ghostRig.root)
 loadVehicleModel(DEFAULT_VEHICLE)
   .then((model) => {
+    // Copied first, because the rig takes the model apart.
+    const copy = new VehicleRig(ghostModel(model), DEFAULT_VEHICLE)
+    scene.remove(ghostRig.root)
+    ghostRig = copy
+    ghostRig.root.visible = false
+    scene.add(ghostRig.root)
     const loaded = new VehicleRig(model, DEFAULT_VEHICLE)
     scene.remove(rig.root)
     disposeModel(rig.root)
@@ -103,6 +137,9 @@ function setMapOpen(open: boolean): void {
 function spawnAt({ x, y, z, heading }: SpawnPoint): void {
   physics.placeAt(x, y, z, heading)
   rules.reset()
+  ghost.stop()
+  traffic.reset()
+  pedestrians.reset()
   Object.assign(previous, physics.state)
   Object.assign(pose, { y, slope: 0, bank: 0 })
   accumulator = 0
@@ -127,10 +164,15 @@ bus.on('action', (action) => {
   else if (action === 'signalLeft') physics.toggleSignal('left')
   else if (action === 'signalRight') physics.toggleSignal('right')
   else if (action === 'toggleGear') physics.toggleGear()
+  else if (action === 'ghostDemo') toggleDemo()
   else if (action === 'toggleCamera') cameras.toggle()
   else if (action === 'toggleLookLock') cameras.toggleLookLock()
   else if (action === 'rewind' && physics.rewind()) {
     rules.rewind()
+    // Everyone else goes back to the same moment on the signal clock.
+    traffic.rewindTo(rules.time)
+    pedestrians.rewindTo(rules.time)
+    ghost.stop()
     Object.assign(previous, physics.state)
     cameras.snap(physics.state.heading)
   }
@@ -142,12 +184,48 @@ ui.append(toolbar)
 new ModeSelector(toolbar, bus)
 new CityMap(toolbar, ui, bus, loadCityMap)
 new RewindButton(toolbar, bus)
+new DemoButton(toolbar, bus)
 new ScoreToast(ui, bus)
 bus.on('mascotUnlocked', () => {
   mascotUnlocked = true
   rig.showMascot()
 })
 new InstructorFeedback(bus).start()
+
+function setDensity(density: TrafficDensity): void {
+  traffic.setDensity(density)
+  try {
+    localStorage.setItem(DENSITY_KEY, density)
+  } catch {
+    // Storage can be blocked; the choice then lasts until the page closes.
+  }
+  bus.emit('densityChanged', density)
+}
+function savedDensity(): TrafficDensity {
+  try {
+    const saved = localStorage.getItem(DENSITY_KEY)
+    if (saved === 'off' || saved === 'light' || saved === 'rush') return saved
+  } catch {
+    // Not available; see above.
+  }
+  return 'light'
+}
+bus.on('densitySelected', setDensity)
+setDensity(savedDensity())
+
+function updatePlayerCar(): void {
+  const { x, z, heading, speed } = physics.state
+  Object.assign(playerCar, { x, z, heading, speed })
+}
+
+function toggleDemo(): void {
+  if (ghost.active) {
+    ghost.stop()
+    return
+  }
+  updatePlayerCar()
+  if (!ghost.start(traffic.network, playerCar)) bus.emit('coach', 'Drive onto a street, facing the way traffic goes, then ask again.')
+}
 // Choosing a mode by hand ends auto-detection until the page is reloaded.
 const stopAutoDetect = autoDetectMode(applyMode)
 bus.on('modeSelected', (mode) => {
@@ -183,6 +261,17 @@ function followGround(dt: number): void {
   pose.bank += (Math.atan2(height(0, half) - height(0, -half), 2 * half) - pose.bank) * blend
 }
 
+const ghostPose: GroundPose = { y: 0, slope: 0, bank: 0 }
+
+function drawGhost(): void {
+  ghostRig.root.visible = ghost.active
+  if (!ghost.active) return
+  const state = ghost.physics.state
+  state.y = tiles.heightAt(state.x, state.z, state.y)
+  ghostPose.y = state.y
+  ghostRig.update(state, ghostPose, ghost.physics.signalLit)
+}
+
 const sunTurn = new THREE.Matrix4().lookAt(SUN_OFFSET, new THREE.Vector3(), THREE.Object3D.DEFAULT_UP)
 const sunTurnBack = sunTurn.clone().invert()
 const SHADOW_TEXEL = (2 * SHADOW_RANGE) / SHADOW_MAP
@@ -213,7 +302,14 @@ function frame(now: number): void {
     while (accumulator >= PHYSICS_DT) {
       Object.assign(previous, physics.state)
       physics.step(input.drive)
+      if (collider.impact) bus.emit('bumped', collider.impact)
       rules.step(physics.state, PHYSICS_DT)
+      updatePlayerCar()
+      if (++bubbleSteps % 2 === 0) {
+        traffic.step(BUBBLE_DT, rules.time, playerCar)
+        pedestrians.step(BUBBLE_DT, rules.time, playerCar, traffic.vehicles)
+      }
+      if (ghost.active) ghost.step(rules.time, playerCar)
       accumulator -= PHYSICS_DT
     }
   }
@@ -228,7 +324,13 @@ function frame(now: number): void {
     navVersion = tiles.navVersion
     rules.loadRoads(tiles.loadedNav())
     props.rebuild(tiles.loadedNav())
+    traffic.loadRoads(tiles.loadedNav())
+    pedestrians.loadRoads(tiles.loadedNav())
+    collider.load([...tiles.loadedNav()].flatMap((nav) => nav.buildings))
   }
+  traffic.draw(rules.time)
+  pedestrians.draw()
+  drawGhost()
   props.update(rules.time)
   followGround(dt)
   rig.update(shown, pose, physics.signalLit)

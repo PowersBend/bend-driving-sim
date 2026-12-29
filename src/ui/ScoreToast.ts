@@ -28,6 +28,16 @@ export class ScoreToast {
       if (this.root.hidden) this.next()
       else this.after(Math.max(0, this.shownAt + MIN_MS - performance.now()))
     })
+    bus.on('bumped', () => {
+      this.show('note', '⟲', 'Bumped a building', 'Press R or Rewind to go back 5 seconds')
+      this.after(SHOW_MS)
+    })
+    bus.on('coach', (line) => {
+      // A grade on screen keeps its turn; the line is still spoken.
+      if (!this.root.hidden && this.root.dataset.tier !== 'note') return
+      this.show('note', '◆', line, 'Textbook demo')
+      this.after(SHOW_MS)
+    })
     bus.on('scoresRewound', ({ removed, count, average }) => {
       this.queue.length = 0
       this.show('rewound', '⟲', removed === 1 ? 'Score taken back' : `${removed} scores taken back`,

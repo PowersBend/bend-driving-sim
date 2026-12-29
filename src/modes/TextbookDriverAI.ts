@@ -1,0 +1,289 @@
+/**
+ * The ghost instructor: drives the next intersection, roundabout or crosswalk ahead of the player the
+ * textbook way. It only chooses inputs; the car moves by the same VehiclePhysics as the player's.
+ */
+import type { DriveInput } from '../controls/types.ts'
+import type { EventBus } from '../events.ts'
+import { PHYSICS_DT, VehiclePhysics } from '../physics/VehiclePhysics.ts'
+import type { VehicleConfig } from '../physics/vehicles.ts'
+import {
+  lanesOf, legKey, projectOn, RoadNetwork, Route, wrap, type Choice, type Leg, type Mark,
+} from '../world/laneGraph.ts'
+import type { NavApproach } from '../world/navTypes.ts'
+import { leftLight, throughLight } from '../world/signalPhases.ts'
+import type { Movement, Obstacle } from '../world/TrafficManager.ts'
+
+/** What the ghost has to look out for. */
+export interface Surroundings {
+  conflict(approach: NavApproach, movement: Movement): boolean
+  vehicles: readonly Obstacle[]
+  crossingBusy(walkId: string): boolean
+}
+
+/** How far the front bumper stops before a line. */
+const BEFORE_LINE = 0.9
+const STOP_HOLD = 1.8
+/** The demonstration starts at least this far before the line, to leave room to signal at 100 feet. */
+const RUN_UP = 55
+const AFTER = 40
+/** About 8 mph. */
+const TURN_SPEED = 3.5
+const LOOK = 45
+const BRAKING = 1.6
+const MAX_SECONDS = 90
+const GIVE_UP = 260
+
+export class TextbookDriverAI {
+  readonly physics: VehiclePhysics
+  active = false
+  private bus: EventBus
+  private around: Surroundings
+  private route: Route | null = null
+  private input: DriveInput = { steer: 0, throttle: 0, brake: 0, analogSteer: true }
+  private s = 0
+  private finish = 0
+  private cleared = 0
+  private stopped = 0
+  private elapsed = 0
+  private said = new Set<string>()
+  private demos = 0
+  private point = { x: 0, y: 0, z: 0, heading: 0 }
+
+  constructor(bus: EventBus, config: VehicleConfig, around: Surroundings) {
+    this.bus = bus
+    this.around = around
+    this.physics = new VehiclePhysics(config)
+  }
+
+  /** Begins a demonstration from the lane the player is in. False if the player is not on a road. */
+  start(network: RoadNetwork, player: Obstacle): boolean {
+    this.stop()
+    const found = network.locate(player.x, player.z, player.heading, 9)
+    if (!found) return false
+
+    // Turn right on one demonstration and left on the next, then carry on straight.
+    const wanted = this.demos++ % 2 ? 'left' : 'right'
+    const picks = new Map<string, Choice | null>()
+    let turned = false
+    let circled = 0
+    const choose = (from: Leg, exits: Choice[]): Choice | null => {
+      const known = picks.get(legKey(from))
+      if (known !== undefined && !from.link.roundabout) return known
+      let pick: Choice | null = null
+      const ring = exits.find((e) => e.link.roundabout)
+      const off = exits.find((e) => !e.link.roundabout)
+      if (from.link.roundabout) {
+        // Around to the second way out.
+        pick = off && (++circled >= 2 || !ring) ? off : ring ?? off ?? null
+        if (pick === off) turned = true
+      } else {
+        const turn = turned ? undefined : exits.find((e) => e.side === wanted) ?? exits.find((e) => e.side !== 'straight')
+        // After the demonstrated turn, a second one could double back across a divided road, so end there instead.
+        pick = turn ?? exits.find((e) => e.side === 'straight') ?? (turned ? null : exits[0] ?? null)
+        if (turn && !ring) turned = true
+        if (ring) pick = ring
+      }
+      picks.set(legKey(from), pick)
+      return pick
+    }
+
+    const { leg } = found
+    const next = choose(leg, network.exits(leg))
+    const lanes = lanesOf(leg)
+    const lane = next?.side === 'left' ? 0 : next?.side === 'right' ? lanes.length - 1 : found.lane
+    let from = found.s + 9
+    const ref = network.control(leg)
+    if (ref) {
+      const line = projectOn(lanes[lane].points, ref.approach.stopLine.center[0], ref.approach.stopLine.center[2]).s
+      if (line > found.s - 2) from = Math.max(0, Math.min(from, line - RUN_UP))
+    }
+
+    this.route = new Route(network, leg, lane, from, choose)
+    this.route.extend(380)
+    // Only what lies ahead; a line already crossed is no demonstration.
+    const turn = this.route.marks.find((m): m is Extract<Mark, { kind: 'turn' }> => m.kind === 'turn' && m.end > 12)
+    const control = this.route.marks.find((m) => m.kind === 'control' && m.s > 12)
+    this.finish = Math.min(360, turn ? turn.end + AFTER : control ? control.s + 60 : 180)
+
+    this.route.sample(0, this.point)
+    this.physics.placeAt(this.point.x, this.point.y, this.point.z, this.point.heading)
+    this.physics.state.speed = Math.min(4, leg.link.speedMph * 0.3)
+    this.s = this.cleared = this.stopped = this.elapsed = 0
+    this.said.clear()
+    this.active = true
+    this.bus.emit('demoChanged', true)
+    this.say('start', 'Watch the gold car. This is the textbook way through.')
+    return true
+  }
+
+  stop(): void {
+    if (!this.active) return
+    this.active = false
+    this.route = null
+    this.bus.emit('demoChanged', false)
+  }
+
+  /** Advances one physics step. `time` is the signal clock. */
+  step(time: number, player: Obstacle): void {
+    const route = this.route
+    if (!route) return
+    const car = this.physics.state
+    const { config } = this.physics
+    this.elapsed += PHYSICS_DT
+    this.follow(route)
+
+    const half = config.length / 2
+    const front = this.s + half
+    const speed = Math.abs(car.speed)
+    let target = route.speedAt(this.s, 35, BRAKING) * 0.9
+    let gap = this.traffic(route)
+    let signal: 'off' | 'left' | 'right' = 'off'
+    for (const mark of route.marks) {
+      if (mark.kind === 'turn') {
+        if (front >= mark.s - mark.lead && this.s <= mark.end) {
+          signal = mark.side
+          // Slow from before the corner until the car is straight again.
+          if (this.s >= mark.end - 24) target = Math.min(target, TURN_SPEED)
+          else if (mark.lead >= 20 && front > mark.s - 18) target = Math.min(target, TURN_SPEED + 2)
+          if (mark.lead < 20) this.say('exit', 'Signaling right to leave the roundabout.')
+          else this.say(`signal:${mark.side}`, `Signaling ${mark.side}, a hundred feet before the turn.`)
+        }
+        continue
+      }
+      if (mark.s <= this.cleared) continue
+      if (mark.s - front > LOOK) break
+      const stop = this.hold(mark, mark.s - front, time, speed)
+      if (stop !== null) gap = Math.min(gap, Math.max(0, stop))
+    }
+    // Aims a little short, so the lag in the pedals does not carry it past.
+    if (gap !== Infinity) target = Math.min(target, gap < 0.6 ? 0 : Math.sqrt(2 * BRAKING * (gap - 0.4)))
+    this.drive(route, target, speed)
+    this.physics.step(this.input)
+    if (car.signal !== signal) {
+      if (signal === 'off') this.physics.toggleSignal(car.signal as 'left' | 'right')
+      else this.physics.toggleSignal(signal)
+    }
+
+    const far = Math.hypot(car.x - player.x, car.z - player.z) > GIVE_UP
+    if (far || this.elapsed > MAX_SECONDS || this.s >= this.finish || (route.complete && this.s >= route.end - 4)) this.stop()
+  }
+
+  /** Keeps `s` at the point on the path beside the car. */
+  private follow(route: Route): void {
+    const { x, z } = this.physics.state
+    let best = Infinity
+    let at = this.s
+    for (let d = 0; d <= 2; d += 0.1) {
+      route.sample(this.s + d, this.point)
+      const distance = Math.hypot(this.point.x - x, this.point.z - z)
+      if (distance < best) {
+        best = distance
+        at = this.s + d
+      }
+    }
+    this.s = at
+  }
+
+  /** Steers at a point ahead on the path and works the pedals toward a speed. */
+  private drive(route: Route, target: number, speed: number): void {
+    const car = this.physics.state
+    const { wheelbase } = this.physics.config
+    const reach = 2.6 + speed * 0.35
+    route.sample(this.s + reach, this.point)
+    // Aimed from the rear axle, which is what the car pivots about.
+    const dx = this.point.x - (car.x - (Math.sin(car.heading) * wheelbase) / 2)
+    const dz = this.point.z - (car.z - (Math.cos(car.heading) * wheelbase) / 2)
+    const off = wrap(Math.atan2(dx, dz) - car.heading)
+    const wheels = -Math.atan((2 * wheelbase * Math.sin(off)) / Math.hypot(dx, dz))
+    this.input.steer = Math.max(-1, Math.min(1, wheels / this.physics.maxSteerAngle))
+
+    // No speeding up until the car is pointed down the road again.
+    if (Math.abs(off) > 0.12) target = Math.min(target, TURN_SPEED)
+    const error = target - speed
+    if (target === 0) {
+      this.input.throttle = 0
+      this.input.brake = speed > 0.5 ? 0.8 : 0.45
+    } else if (error > -0.3) {
+      this.input.throttle = Math.max(0, Math.min(0.7, 0.14 + error * 0.3))
+      this.input.brake = 0
+    } else {
+      this.input.throttle = 0
+      this.input.brake = Math.min(1, -error * 0.3)
+    }
+  }
+
+  /** Room left behind whatever is in the lane ahead. */
+  private traffic(route: Route): number {
+    const half = this.physics.config.length / 2
+    const car = this.physics.state
+    const near = this.around.vehicles.filter((v) => Math.hypot(v.x - car.x, v.z - car.z) < 40)
+    for (let d = half; near.length && d <= half + 25; d += 1.5) {
+      route.sample(this.s + d, this.point)
+      for (const v of near) {
+        // Only those going the same way; oncoming cars are the yield rules' business.
+        if (Math.cos(v.heading - this.point.heading) < 0.3) continue
+        if (Math.hypot(v.x - this.point.x, v.z - this.point.z) < v.length / 2 + 0.5) return Math.max(0, d - half - 1.5)
+      }
+    }
+    return Infinity
+  }
+
+  /** Meters this mark lets the front bumper travel, or null to carry on. */
+  private hold(mark: Exclude<Mark, { kind: 'turn' }>, ahead: number, time: number, speed: number): number | null {
+    if (mark.kind === 'walk') {
+      if (ahead < -0.5) {
+        this.cleared = mark.s
+        return null
+      }
+      const stop = ahead - 2.6
+      if (stop < -1 || !this.around.crossingBusy(mark.walk.id)) return null
+      this.say('walk', 'Someone is crossing. Stopping behind the crosswalk until they are clear.')
+      return stop
+    }
+    const { ref, side } = mark
+    const stop = ahead - BEFORE_LINE
+    const pass = () => {
+      this.cleared = mark.s
+      this.stopped = 0
+      return null
+    }
+    if (ahead < -1) return pass()
+    const { control, approach, index, plan } = ref
+
+    if (plan) {
+      const arrow = side === 'left' && plan.approaches[index].left !== 'circular'
+      const light = side === 'left' ? leftLight(plan, index, time) : throughLight(plan, index, time)
+      if (light === 'red') {
+        // Only a car already moving through has passed the point of stopping.
+        if (stop < -0.6 && speed > 3) return null
+        this.say('red', 'Red light. Stopping completely behind the white line.')
+        return stop
+      }
+      if (light === 'yellow' && stop > (speed * speed) / (2 * 3)) return stop
+      const unprotected = side === 'left' && light !== 'yellow' && (!arrow || light === 'flashing_yellow')
+      if (unprotected && this.around.conflict(approach, 'turnLeft')) {
+        this.say('oncoming', arrow ? 'Flashing yellow arrow. Oncoming traffic goes first.' : 'Turning left, so oncoming traffic goes first.')
+        return stop
+      }
+      return ahead < 0.3 ? pass() : null
+    }
+
+    if (control.type === 'give_way') {
+      if (ahead > 14) return null
+      this.say('yield', control.roundabout ? 'Slowing to yield to everyone already in the roundabout.' : 'Yield sign. Slowing down to look.')
+      if (this.around.conflict(approach, control.roundabout ? 'enterRoundabout' : 'cross')) return stop
+      return ahead < 1.5 ? pass() : null
+    }
+
+    if (speed < 0.1 && ahead < 2.5) this.stopped += PHYSICS_DT
+    if (ahead < 20) this.say('stop', 'Stop sign. Full stop behind the line, then look left, right and left.')
+    if (this.stopped < STOP_HOLD || this.around.conflict(approach, 'cross')) return stop
+    return pass()
+  }
+
+  private say(key: string, line: string): void {
+    if (this.said.has(key)) return
+    this.said.add(key)
+    this.bus.emit('coach', line)
+  }
+}

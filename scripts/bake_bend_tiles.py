@@ -762,6 +762,38 @@ class Controls:
         self._signs()
         self._roundabouts()
         self.zones = self._zones()
+        # Added last, so they never move a stop line.
+        self.unmarked = self._unmarked()
+
+    def _unmarked(self):
+        """
+        Oregon has a crosswalk at every intersection, painted or not (ORS 801.220), and the map rarely records
+        the unpainted ones. Adds one on each street leg that has no mapped crossing, where a differently named
+        street runs across it. Driveways, alleys, ramps and a road splitting in two do not count.
+        """
+        walkable = {'primary', 'secondary', 'tertiary', 'unclassified', 'residential', 'living_street'}
+        signals = {n for c in self.controls if c['type'] == 'traffic_signals' for a in c['approaches']
+                   for n in [a['junction']]}
+        out = []
+        for node, ends in self.roads.ends.items():
+            if self.roads.degree[node] < 3 or any(l.ring for l, _ in ends):
+                continue
+            for link, end in ends:
+                trim = link.trim[end]
+                if link.highway not in walkable or trim <= 0 or link.length < trim + 4:
+                    continue
+                if not any(other is not link and other.highway in walkable and other.name and other.name != link.name
+                           and abs(math.sin(heading_of(other.away(e)) - heading_of(link.away(end)))) > math.sqrt(0.5)
+                           for other, e in ends):
+                    continue
+                # Just inside the junction side of the stop line.
+                back = max(1.0, trim - 1.5)
+                s = back if end == 'u' else link.length - back
+                if any(abs(s - other) < 18 for other in self.cross_s[link.id]):
+                    continue
+                out.append(dict(id=f'crosswalk:{node}:{link.id}', link=link, s=s, style='none',
+                                signal=node in signals, island=False, inferred=True))
+        return out
 
     def _crosswalks(self):
         out = []
@@ -1310,7 +1342,7 @@ def bake_buildings(tiles, terrain, features, roads):
     tree = shapely.STRtree([g for _, g in land])
     lanes = [p for l in roads.links if l.main for p in road_polygon(l, 0.5, only_flat=False)]
     lane_tree = shapely.STRtree(lanes)
-    count = 0
+    count, footprints = 0, []
     for row, shape in features:
         if tag(row, 'building') in (None, 'no'):
             continue
@@ -1327,7 +1359,17 @@ def bake_buildings(tiles, terrain, features, roads):
                 style, height, rng = classify(row, part, land, tree)
                 add_building(mesh, shapely.orient_polygons(part), style, height, rng, terrain)
                 count += 1
-    return count
+                # Open canopies can be driven under, so they are not solid.
+                if tag(row, 'building') != 'roof':
+                    footprints.append(footprint(part))
+    return count, footprints
+
+
+def footprint(shape):
+    """Simplified outline for collision: [outer ring, holes...], each a flat [x0, z0, x1, z1, ...]."""
+    shape = shape.simplify(0.6)
+    return [[round(float(v), 2) + 0.0 for p in ring.coords[:-1] for v in p]
+            for ring in [shape.exterior, *shape.interiors]]
 
 
 def add_walls(mesh, ring, low, high, color):
@@ -1469,9 +1511,15 @@ def nav_approach(control, a, index):
     return out
 
 
-def write_nav(tiles, terrain, roads, controls):
+def write_nav(tiles, terrain, roads, controls, footprints):
     owner = lambda p: (math.floor(p[0] / TILE), math.floor(p[1] / TILE))
-    data = {t: dict(version=1, tile=list(t), links=[], controls=[], crosswalks=[], signalZones=[]) for t in tiles}
+    data = {t: dict(version=1, tile=list(t), links=[], controls=[], crosswalks=[], signalZones=[], buildings=[])
+            for t in tiles}
+    for rings in footprints:
+        outer = rings[0]
+        t = owner((sum(outer[0::2]) / (len(outer) / 2), sum(outer[1::2]) / (len(outer) / 2)))
+        if t in data:
+            data[t]['buildings'].append(rings)
     tree = shapely.STRtree([LineString(l.line[:, [0, 2]]).buffer(l.reach) for l in roads.links])
     for tx, tz in tiles:
         area = box(tx * TILE, tz * TILE, (tx + 1) * TILE, (tz + 1) * TILE)
@@ -1488,13 +1536,13 @@ def write_nav(tiles, terrain, roads, controls):
                       round(float(control['center'][1]), 2)],
             source=control['source'], allWay=bool(control.get('all_way')), roundabout=bool(control.get('roundabout')),
             approaches=[nav_approach(control, a, i) for i, a in enumerate(control['approaches'])]))
-    for c in controls.crosswalks:
+    for c in controls.crosswalks + controls.unmarked:
         link = c['link']
         point, heading = position(link, 'forward', c['s'], (link.lo + link.hi) / 2)
         t = owner(point[[0, 2]])
         if t in data:
             data[t]['crosswalks'].append(dict(
-                id=f"crosswalk:{c['node']}", link=link.id, s=round(float(c['s']), 2), position=xyz(point)[0],
+                id=c.get('id') or f"crosswalk:{c['node']}", link=link.id, s=round(float(c['s']), 2), position=xyz(point)[0],
                 heading=round(heading, 4), width=round(link.hi - link.lo, 2), style=c['style'],
                 signalized=c['signal'], island=c['island'], source='inferred' if c['inferred'] else 'osm'))
     for zone in controls.zones:
@@ -1636,14 +1684,14 @@ def bake_tiles():
     asphalt = bake_roads(tiles, roads)
     bake_markings(tiles, roads, controls)
     bake_ground(tiles, terrain, features, asphalt)
-    buildings = bake_buildings(tiles, terrain, features, roads)
+    buildings, footprints = bake_buildings(tiles, terrain, features, roads)
 
     TILE_DIR.mkdir(parents=True, exist_ok=True)
     for old in TILE_DIR.glob('tile_*'):
         old.unlink()
     for (tx, tz), meshes in tiles.meshes.items():
         export_glb(meshes, TILE_DIR / f'tile_{tx}_{tz}.glb')
-    write_nav(names, terrain, roads, controls)
+    write_nav(names, terrain, roads, controls, footprints)
     manifest = dict(
         version=1, tileSize=TILE, origin=dict(lat=ORIGIN[0], lon=ORIGIN[1]), bounds=BOUNDS, tiles=names,
         spawn=find_spawn(roads, controls),
@@ -1660,7 +1708,7 @@ def report(roads, controls, buildings, terrain):
     print(f"  {len(signals)} signalized junctions ({sum(c['source'] == 'inferred' for c in signals)} inferred), "
           f'{len(arrows)} flashing yellow arrows, {signs("stop")} stop and {signs("give_way")} yield approaches')
     complete = sum(z['length'] > SIGNAL_DISTANCE - 0.2 for z in controls.zones)
-    print(f'  {len(controls.crosswalks)} crosswalks, {complete}/{len(controls.zones)} full 100-ft signal zones')
+    print(f'  {len(controls.crosswalks)} mapped + {len(controls.unmarked)} unmarked crosswalks, {complete}/{len(controls.zones)} full 100-ft signal zones')
     for over, under, point in roads.crossings:
         gap = [np.interp(LineString(l.line[:, [0, 2]]).project(point), along(l.line), l.line[:, 1])
                for l in (over, under)]

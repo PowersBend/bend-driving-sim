@@ -1,0 +1,428 @@
+/**
+ * Smart Bubble pedestrians: walkers who stay on the sidewalks, and people crossing at street
+ * intersections, marked or not. They pause at the curb, wait for their turn and a safe gap, and hold or
+ * step back rather than ever being run over.
+ */
+import * as THREE from 'three'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import type { NavApproach, NavCrosswalk, NavLink, TileNav } from './navTypes.ts'
+import { CURB, isAtIntersection, sidewalkPoint, Sidewalks, type Stretch } from './sidewalks.ts'
+import { leftLight, planSignals, throughLight, type SignalPlan } from './signalPhases.ts'
+import type { Obstacle } from './TrafficManager.ts'
+
+export interface Pedestrian {
+  id: number
+  /** The crosswalk being used, or null for someone on a sidewalk. */
+  walk: NavCrosswalk | null
+  link: NavLink | null
+  /** Crossers: meters right of the middle of the road. Walkers: meters along the sidewalk. */
+  u: number
+  dir: 1 | -1
+  /** Which sidewalk a walker is on. */
+  side: 1 | -1
+  /** The unbroken piece of sidewalk a walker stays on. */
+  stretch: Stretch | null
+  waiting: number
+  held: number
+  color: number
+  x: number
+  y: number
+  z: number
+  heading: number
+  stride: number
+}
+
+const SPEED = 1.35
+const HURRY = 2.2
+/** Sidewalks run this far outside the pavement. */
+const MAX_CROSSERS = 4
+/** Seconds everyone stands at the curb and looks before stepping off, plus up to this much again. */
+export const CURB_PAUSE = 1.5
+/** Chance of someone at a crosswalk the player is coming up to, and elsewhere nearby, per half second. */
+const CHANCE_AHEAD = 0.075
+const CHANCE_NEARBY = 0.001
+const WALKERS = 14
+const NEAR = 130
+const FORGET = 170
+const COLORS = [0xd24b3e, 0x2f7fc1, 0xe8a13a, 0x4f9a5b, 0x7a5aa6, 0x2c3440, 0xd9d4c7, 0x2aa39a]
+/** Signal stop lines this close to a crosswalk belong to its intersection. */
+const SIGNAL_REACH = 35
+const SNAPSHOTS = 55
+const SNAPSHOT_EVERY = 0.1
+const SAVED = 5
+const MAX = MAX_CROSSERS + WALKERS
+
+interface Signal {
+  plan: SignalPlan
+  index: number
+  approach: NavApproach
+}
+
+export class PedestrianManager {
+  readonly group = new THREE.Group()
+  people: Pedestrian[] = []
+  /** Those in a roadway, refreshed each step so the rules can ask often without allocating. */
+  private roadway: Pedestrian[] = []
+  /** Crosswalks at street intersections, the only places anyone crosses. */
+  private walks: NavCrosswalk[] = []
+  private links: NavLink[] = []
+  private sidewalks = new Sidewalks([])
+  private signals: Signal[] = []
+  private nearSignals = new Map<string, Signal[]>()
+  /** When each crosswalk may bring out someone new. */
+  private quiet = new Map<string, number>()
+  private vehicles: readonly Obstacle[] = []
+  private player: Obstacle = { x: 0, z: 0, heading: 0, speed: 0, length: 4.8, width: 1.9 }
+  private time = 0
+  private clock = 0
+  private nextId = 1
+  private snapshots: { time: number; count: number; list: Pedestrian[]; data: Float64Array }[] = []
+  private snapshotAt = 0
+  private snapshotClock = 0
+  private random: () => number
+  private torso: THREE.InstancedMesh
+  private head: THREE.InstancedMesh
+  private legs: THREE.InstancedMesh
+  private dummy = new THREE.Object3D()
+  private color = new THREE.Color()
+
+  constructor(random: () => number = Math.random) {
+    this.random = random
+    const lambert = () => new THREE.MeshLambertMaterial({ flatShading: true })
+    const arms = [-0.27, 0.27].map((x) => new THREE.BoxGeometry(0.1, 0.55, 0.14).translate(x, 1.14, 0))
+    this.torso = new THREE.InstancedMesh(mergeGeometries([new THREE.BoxGeometry(0.42, 0.62, 0.24).translate(0, 1.15, 0), ...arms]), lambert(), MAX)
+    this.head = new THREE.InstancedMesh(new THREE.BoxGeometry(0.23, 0.26, 0.23).translate(0, 1.62, 0),
+      new THREE.MeshLambertMaterial({ color: 0xc99b78, flatShading: true }), MAX)
+    // Hinged at the hip, so it can swing.
+    this.legs = new THREE.InstancedMesh(new THREE.BoxGeometry(0.15, 0.84, 0.17).translate(0, -0.42, 0),
+      new THREE.MeshLambertMaterial({ color: 0x2b3240, flatShading: true }), MAX * 2)
+    for (const mesh of [this.torso, this.head, this.legs]) {
+      mesh.count = 0
+      mesh.castShadow = true
+      this.group.add(mesh)
+    }
+  }
+
+  loadRoads(tiles: Iterable<TileNav>): void {
+    const links = new Map<string, NavLink>()
+    const walks: NavCrosswalk[] = []
+    this.signals = []
+    this.nearSignals.clear()
+    for (const nav of tiles) {
+      for (const link of nav.links) links.set(link.id, link)
+      walks.push(...nav.crosswalks)
+      for (const control of nav.controls) {
+        if (control.type !== 'traffic_signals') continue
+        const plan = planSignals(control)
+        control.approaches.forEach((approach, index) => this.signals.push({ plan, index, approach }))
+      }
+    }
+    const all = [...links.values()]
+    this.walks = walks.filter((walk) => isAtIntersection(walk, links, all))
+    this.sidewalks = new Sidewalks(all)
+    this.links = all.filter((l) => l.highway !== 'service' && l.highway !== 'trunk' && !l.roundabout && !l.bridge)
+  }
+
+  reset(): void {
+    this.people.length = 0
+    this.roadway.length = 0
+    this.quiet.clear()
+    this.snapshots.length = 0
+    this.snapshotAt = 0
+  }
+
+  /** True while someone is in this crosswalk's roadway. */
+  blocking(walkId: string): boolean {
+    for (const p of this.roadway) if (p.walk!.id === walkId) return true
+    return false
+  }
+
+  /** Everyone in a roadway right now. */
+  crossing(): readonly Pedestrian[] {
+    return this.roadway
+  }
+
+  /** Sends someone across a crosswalk. `from` is the side they start on. */
+  cross(walk: NavCrosswalk, from: 1 | -1 = this.random() < 0.5 ? 1 : -1, waiting = 0): Pedestrian {
+    const p: Pedestrian = {
+      id: this.nextId++, walk, link: null, u: from * (walk.width / 2 + CURB), dir: from === 1 ? -1 : 1, side: from,
+      // Nobody walks straight off the curb.
+      waiting: CURB_PAUSE * (1 + this.random()) + waiting, held: 0, stretch: null, color: COLORS[Math.floor(this.random() * COLORS.length)], x: 0, y: 0, z: 0, heading: 0, stride: 0,
+    }
+    this.locate(p)
+    this.people.push(p)
+    return p
+  }
+
+  step(dt: number, time: number, player: Obstacle, traffic: readonly Obstacle[]): void {
+    this.time = time
+    this.player = player
+    this.vehicles = traffic
+    this.clock += dt
+    if (this.clock >= 0.5) {
+      this.clock = 0
+      this.populate()
+    }
+    for (const p of this.people) {
+      if (p.walk) this.stepCrosser(p, p.walk, dt)
+      else this.stepWalker(p, dt)
+    }
+    keep(this.people, (p) => {
+      if (Math.hypot(p.x - player.x, p.z - player.z) > FORGET) return false
+      if (p.walk) return p.u * p.dir < p.walk.width / 2 + CURB
+      return true
+    })
+    this.findRoadway()
+    this.snapshotClock += dt
+    if (this.snapshotClock >= SNAPSHOT_EVERY) {
+      this.snapshotClock = 0
+      this.save()
+    }
+  }
+
+  rewindTo(time: number): void {
+    let found: (typeof this.snapshots)[number] | null = null
+    for (const snapshot of this.snapshots) {
+      if (snapshot.time <= time + 1e-6 && (!found || snapshot.time > found.time)) found = snapshot
+    }
+    if (!found) return
+    this.people = found.list.slice(0, found.count)
+    this.people.forEach((p, i) => {
+      const data = found.data
+      p.u = data[i * SAVED]
+      p.waiting = data[i * SAVED + 1]
+      p.held = data[i * SAVED + 2]
+      p.stride = data[i * SAVED + 3]
+      p.dir = data[i * SAVED + 4] as 1 | -1
+      this.locate(p)
+    })
+    this.findRoadway()
+    this.quiet.clear()
+    this.snapshots.length = 0
+    this.snapshotAt = 0
+  }
+
+  private findRoadway(): void {
+    this.roadway.length = 0
+    for (const p of this.people) if (onRoad(p)) this.roadway.push(p)
+  }
+
+  private save(): void {
+    const slot = (this.snapshots[this.snapshotAt] ??= { time: 0, count: 0, list: [], data: new Float64Array(MAX * SAVED) })
+    this.snapshotAt = (this.snapshotAt + 1) % SNAPSHOTS
+    slot.time = this.time
+    slot.count = Math.min(MAX, this.people.length)
+    for (let i = 0; i < slot.count; i++) {
+      const p = this.people[i]
+      slot.list[i] = p
+      slot.data.set([p.u, p.waiting, p.held, p.stride, p.dir], i * SAVED)
+    }
+  }
+
+  private populate(): void {
+    const { x, z, heading, speed } = this.player
+    let crossers = this.people.filter((p) => p.walk).length
+    const walkers = this.people.length - crossers
+    for (const walk of this.walks) {
+      if (crossers >= MAX_CROSSERS) break
+      const dx = walk.position[0] - x
+      const dz = walk.position[2] - z
+      const away = Math.hypot(dx, dz)
+      if (away > NEAR || (this.quiet.get(walk.id) ?? 0) > this.time) continue
+      // Mostly where the player is heading, so there is someone to stop for.
+      const ahead = dx * Math.sin(heading) + dz * Math.cos(heading)
+      const coming = speed > 2 && ahead > 30 && away < 75 && Math.abs(Math.cos(walk.heading - heading)) > 0.8 &&
+        ahead > away * 0.93
+      if (this.random() > (coming ? CHANCE_AHEAD : CHANCE_NEARBY)) {
+        if (coming) this.quiet.set(walk.id, this.time + 30)
+        continue
+      }
+      this.cross(walk, undefined, coming ? 0 : this.random() * 4)
+      this.quiet.set(walk.id, this.time + 90)
+      crossers++
+    }
+    for (let i = walkers, tries = 0; i < WALKERS && tries < 40 && this.links.length; tries++) {
+      const link = this.links[Math.floor(this.random() * this.links.length)]
+      const side = this.random() < 0.5 ? 1 : -1
+      const stretches = this.sidewalks.stretches(link, side)
+      if (!stretches.length) continue
+      const stretch = stretches[Math.floor(this.random() * stretches.length)]
+      const p: Pedestrian = {
+        id: this.nextId++, walk: null, link, u: stretch.from + this.random() * (stretch.to - stretch.from),
+        dir: this.random() < 0.5 ? 1 : -1, side, stretch, waiting: 0, held: 0,
+        color: COLORS[Math.floor(this.random() * COLORS.length)], x: 0, y: 0, z: 0, heading: 0, stride: this.random() * 6,
+      }
+      this.locate(p)
+      const away = Math.hypot(p.x - x, p.z - z)
+      if (away > NEAR || away < 25) continue
+      this.people.push(p)
+      i++
+    }
+  }
+
+  private stepWalker(p: Pedestrian, dt: number): void {
+    p.u += p.dir * SPEED * dt
+    // At a corner or the end of the block they turn back, never stepping into the street.
+    const { from, to } = p.stretch!
+    if (p.u > to || p.u < from) {
+      p.u = Math.max(from, Math.min(to, p.u))
+      p.dir = p.dir === 1 ? -1 : 1
+    }
+    p.stride += dt * 6
+    this.locate(p)
+  }
+
+  private stepCrosser(p: Pedestrian, walk: NavCrosswalk, dt: number): void {
+    const edge = walk.width / 2
+    const atCurb = p.u * p.dir < -edge - 0.25
+    if (p.waiting > 0) {
+      p.waiting -= dt
+      return
+    }
+    // Step off only when it is this person's turn and nobody is too close to stop.
+    const stepping = p.u * p.dir + SPEED * dt >= -edge - 0.25
+    if (atCurb && stepping && !(this.walkSignal(walk) && this.roomToStop(walk))) return
+
+    // Crossing what is left of the road: a car too close to stop means waiting or stepping back.
+    const next = p.u + p.dir * SPEED * dt
+    const [rx, rz] = [-Math.cos(walk.heading), Math.sin(walk.heading)]
+    const at = (u: number): [number, number] => [walk.position[0] + rx * u, walk.position[2] + rz * u]
+    const inTheWay = this.threat(...at(p.u), p.held > 6)
+    if (inTheWay) {
+      // Out of its path, sideways to the way it is going.
+      const left = (p.x - inTheWay.x) * Math.cos(inTheWay.heading) - (p.z - inTheWay.z) * Math.sin(inTheWay.heading)
+      const across = rx * Math.cos(inTheWay.heading) - rz * Math.sin(inTheWay.heading)
+      p.u += (Math.sign(left * across) || -p.dir) * HURRY * dt
+      p.held += dt
+    } else if (!atCurb && this.threat(...at(next), p.held > 6)) {
+      p.held += dt
+      this.locate(p)
+      return
+    } else {
+      p.u = next
+      p.held = 0
+    }
+    p.stride += dt * 6
+    this.locate(p)
+  }
+
+  /** The vehicle about to drive over a point, if any. */
+  private threat(x: number, z: number, ignoreStopped: boolean): Obstacle | null {
+    const near = (o: Obstacle) => {
+      const speed = Math.abs(o.speed)
+      if (ignoreStopped && speed < 0.3) return false
+      const dx = x - o.x
+      const dz = z - o.z
+      const forward = (dx * Math.sin(o.heading) + dz * Math.cos(o.heading)) * (o.speed < -0.3 ? -1 : 1)
+      const side = Math.abs(dx * Math.cos(o.heading) - dz * Math.sin(o.heading))
+      const reach = o.length / 2 + (speed > 0.3 ? speed * 1.1 : 0) + 0.4
+      return side < o.width / 2 + 0.6 && forward > -o.length / 2 - 0.4 && forward < reach
+    }
+    if (near(this.player)) return this.player
+    return this.vehicles.find(near) ?? null
+  }
+
+  /**
+   * At a signal, people go on the Walk phase: while the traffic alongside them has a green, and only if
+   * the road they are crossing stays held long enough to get across.
+   */
+  private walkSignal(walk: NavCrosswalk): boolean {
+    if (!walk.signalized) return true
+    let signals = this.nearSignals.get(walk.id)
+    if (!signals) {
+      signals = this.signals.filter(({ approach }) => {
+        const [x, , z] = approach.stopLine.center
+        return Math.hypot(x - walk.position[0], z - walk.position[2]) < SIGNAL_REACH
+      })
+      this.nearSignals.set(walk.id, signals)
+    }
+    const needed = walk.width / SPEED
+    let alongside = false
+    let green = false
+    for (const { plan, index, approach } of signals) {
+      // Traffic going the way the walker goes runs across the crosswalk's road.
+      if (Math.abs(Math.cos(approach.heading - walk.heading)) < 0.5) {
+        alongside = true
+        green ||= throughLight(plan, index, this.time) === 'green'
+        continue
+      }
+      for (let later = 0; later <= needed + 1; later += 1) {
+        if (throughLight(plan, index, this.time + later) !== 'red' || leftLight(plan, index, this.time + later) !== 'red') return false
+      }
+    }
+    // With no street alongside, such as a signal on one leg only, the held road is the Walk phase.
+    return green || !alongside
+  }
+
+  /** Could every driver heading for this crosswalk still stop comfortably? */
+  private roomToStop(walk: NavCrosswalk): boolean {
+    const clear = (o: Obstacle) => {
+      if (o.speed < 0.5) return true
+      const dx = walk.position[0] - o.x
+      const dz = walk.position[2] - o.z
+      const ahead = dx * Math.sin(o.heading) + dz * Math.cos(o.heading)
+      const side = Math.abs(dx * Math.cos(o.heading) - dz * Math.sin(o.heading))
+      if (side > walk.width / 2 + 2 || ahead < -o.length / 2) return true
+      return ahead - o.length / 2 - 2 > (o.speed * o.speed) / (2 * 3) + o.speed * 0.6
+    }
+    return clear(this.player) && this.vehicles.every(clear)
+  }
+
+  private locate(p: Pedestrian): void {
+    if (p.walk) {
+      const h = p.walk.heading
+      p.x = p.walk.position[0] - Math.cos(h) * p.u
+      p.y = p.walk.position[1]
+      p.z = p.walk.position[2] + Math.sin(h) * p.u
+      p.heading = Math.atan2(-Math.cos(h) * p.dir, Math.sin(h) * p.dir)
+      return
+    }
+    sidewalkPoint(p.link!, p.side, p.u, p)
+    if (p.dir < 0) p.heading += Math.PI
+  }
+
+  draw(): void {
+    const dummy = this.dummy
+    let count = 0
+    for (const p of this.people) {
+      if (count >= MAX) break
+      dummy.position.set(p.x, p.y, p.z)
+      dummy.rotation.set(0, p.heading, 0, 'YXZ')
+      dummy.updateMatrix()
+      this.torso.setMatrixAt(count, dummy.matrix)
+      this.head.setMatrixAt(count, dummy.matrix)
+      this.torso.setColorAt(count, this.color.setHex(p.color))
+      const swing = Math.sin(p.stride) * 0.5
+      for (let i = 0; i < 2; i++) {
+        const side = 1 - 2 * i
+        dummy.position.set(p.x + Math.cos(p.heading) * 0.11 * side, p.y + 0.84, p.z - Math.sin(p.heading) * 0.11 * side)
+        dummy.rotation.set(swing * side, p.heading, 0, 'YXZ')
+        dummy.updateMatrix()
+        this.legs.setMatrixAt(count * 2 + i, dummy.matrix)
+      }
+      count++
+    }
+    show(this.torso, count)
+    show(this.head, count)
+    show(this.legs, count * 2)
+  }
+}
+
+function show(mesh: THREE.InstancedMesh, count: number): void {
+  mesh.count = count
+  mesh.visible = count > 0
+  if (!count) return
+  mesh.instanceMatrix.needsUpdate = true
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+  mesh.computeBoundingSphere()
+}
+
+/** Any part of the person on the roadway counts (ORS 811.028(4)). */
+const onRoad = (p: Pedestrian) => !!p.walk && Math.abs(p.u) <= p.walk.width / 2 + 0.25
+
+/** Removes in place whatever fails the test. */
+function keep<T>(list: T[], test: (item: T) => boolean): void {
+  let kept = 0
+  for (const item of list) if (test(item)) list[kept++] = item
+  list.length = kept
+}

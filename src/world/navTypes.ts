@@ -101,6 +101,8 @@ export interface NavCrosswalk {
   source: Source
 }
 
+export type NavBuilding = number[][]
+
 /** The last 100 feet before a possible turn, where ORS 811.335 requires a signal. */
 export interface NavSignalZone {
   id: string
@@ -122,6 +124,8 @@ export interface TileNav {
   controls: NavControl[]
   crosswalks: NavCrosswalk[]
   signalZones: NavSignalZone[]
+  /** Solid building outlines: each is [outer ring, holes...], and a ring is a flat [x0, z0, x1, z1, ...]. */
+  buildings: NavBuilding[]
   /** Ground heights in rows from north to south, (cells + 1) per side. Null means flat at 0. */
   terrain: { cells: number; heights: number[] } | null
 }

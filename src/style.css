@@ -74,8 +74,16 @@ html, body {
 .mode-keys { margin: 2px 0 0; line-height: 1.8; }
 /* Key names are no use on a touchscreen, and the panel has to fit a phone. */
 @media (pointer: coarse) { .mode-keys { display: none; } }
+.density-row { display: grid; grid-template-columns: 1fr 1fr 1.4fr; gap: 6px; font-size: 13px; }
+.density-row span { grid-column: 1 / -1; font-size: 11px; color: #c3ccd4; }
+.density-row .mode-option { text-align: center; padding-inline: 4px; }
 .feedback-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 13px; }
 kbd { padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+
+/* Phones: slimmer buttons keep the HUD under 15% of the screen. */
+@media (pointer: coarse) and (max-width: 720px), (pointer: coarse) and (max-height: 500px) {
+  .hud-button { min-height: 36px; padding: 0 9px; }
+}
 
 /* Scores */
 .score-toast {
@@ -89,6 +97,7 @@ kbd { padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; font: i
 .score-toast b, .score-toast span { display: block; }
 .score-toast b { font-size: 13px; }
 .score-toast span { font-size: 11px; color: #c3ccd4; }
+.score-toast[data-tier="note"] { --tier: #35e0ff; }
 .score-toast[data-tier="gold"] { --tier: #ffcf4a; }
 .score-toast[data-tier="green"] { --tier: #5fd38a; }
 .score-toast[data-tier="yellow"] { --tier: #ff9f45; }

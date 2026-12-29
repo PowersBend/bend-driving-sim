@@ -1,4 +1,5 @@
 import type { EventBus, Telemetry } from '../events.ts'
+import { isPhone } from './isPhone.ts'
 
 const REFRESH_MS = 100
 const ROWS = ['Speed', 'Gear', 'Steering', 'Blinker', 'Gamepad'] as const
@@ -16,6 +17,7 @@ export class DebugHud {
     this.toggleButton.type = 'button'
     this.toggleButton.textContent = 'Debug'
     this.toggleButton.setAttribute('aria-expanded', 'true')
+    if (isPhone()) this.toggle()
     this.toggleButton.addEventListener('click', () => {
       this.toggle()
       this.toggleButton.blur()

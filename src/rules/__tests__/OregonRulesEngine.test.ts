@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { EventBus, type ScoreEvent } from '../../events.ts'
 import type { SignalState } from '../../physics/VehiclePhysics.ts'
-import type { NavApproach, NavControl, NavLink, NavSignalZone, Point3, TileNav } from '../../world/navTypes.ts'
+import type { NavApproach, NavControl, NavCrosswalk, NavLink, NavSignalZone, Point3, TileNav } from '../../world/navTypes.ts'
 import { leftLight, planSignals, throughLight } from '../../world/signalPhases.ts'
-import { OregonRulesEngine, type TrafficQuery } from '../OregonRulesEngine.ts'
+import { OregonRulesEngine, type PedestrianQuery, type TrafficQuery } from '../OregonRulesEngine.ts'
 import { gradeExit, gradeSignal, gradeStop } from '../rules.ts'
 
 const DT = 1 / 120
@@ -35,7 +35,7 @@ function town(control: Partial<NavControl> | null, crossOneWay = false): TileNav
     links: ['south'], points: [[0, 0, -38.48], [0, 0, -8]],
   }
   return {
-    version: 1, tile: [0, 0], crosswalks: [], terrain: null, signalZones: [zone],
+    version: 1, tile: [0, 0], crosswalks: [], buildings: [], terrain: null, signalZones: [zone],
     links: [
       link('south', [0, 0, -200], [0, 0, 0], {
         lanesSource: 'osm', edges: [-3.5, 7],
@@ -61,11 +61,11 @@ class Drive {
   readonly engine: OregonRulesEngine
   car = { x: -1.75, z: -100, heading: 0, speed: 0, signal: 'off' as SignalState }
 
-  constructor(nav: TileNav[], traffic: TrafficQuery | null = null) {
+  constructor(nav: TileNav[], traffic: TrafficQuery | null = null, pedestrians: PedestrianQuery | null = null) {
     const bus = new EventBus()
     bus.on('score', (score) => this.scores.push(score))
     bus.on('scoresRewound', ({ removed }) => this.rewound.push(removed))
-    this.engine = new OregonRulesEngine(bus, CAR_LENGTH, traffic)
+    this.engine = new OregonRulesEngine(bus, CAR_LENGTH, traffic, pedestrians)
     this.engine.loadRoads(nav)
   }
 
@@ -311,6 +311,73 @@ describe('roundabouts', () => {
   it('is Yellow when the signal is forgotten', () => expect(reedMarket(null).tiers).toEqual(['roundabout:yellow']))
   it('is Red when entering in front of someone', () => {
     expect(reedMarket(15, { conflict: () => true }).tiers).toEqual(['roundabout:red'])
+  })
+})
+
+describe('pedestrians in a crosswalk', () => {
+  const walk: NavCrosswalk = {
+    id: 'walk', link: 'south', s: 190, position: [0, 0, -5], heading: 0, width: 7, style: 'none', signalized: false,
+    island: false, source: 'inferred',
+  }
+  /** Someone in the crosswalk until `clear` is called. The car is at x = -1.75. */
+  function street(x = -1.75, extra: Partial<NavCrosswalk> = {}) {
+    const people = [{ x, z: -5, walk: { ...walk, ...extra } }]
+    const drive = new Drive([town(null)], null, { crossing: () => people })
+    return { drive, clear: () => void (people.length = 0) }
+  }
+  /** Stops with the front bumper this far before the near edge of the crosswalk. */
+  const upTo = (drive: Drive, gap: number, mph = 15) => drive.go(-6.5 - gap - CAR_LENGTH / 2 - drive.car.z, mph)
+
+  it('is Gold for stopping behind it until they clear', () => {
+    const { drive, clear } = street()
+    upTo(drive, 1).wait(2)
+    expect(drive.tiers).toEqual([])
+    clear()
+    drive.go(20, 10)
+    expect(drive.tiers).toEqual(['crosswalk:gold'])
+    expect(drive.scores[0].citation).toBe('ORS 811.028')
+  })
+
+  it('is Red for driving past them, and for setting off too soon', () => {
+    const through = street()
+    through.drive.go(120, 20)
+    expect(through.drive.tiers).toEqual(['crosswalk:red'])
+
+    const early = street()
+    upTo(early.drive, 1).wait(2).go(20, 10)
+    expect(early.drive.tiers).toEqual(['crosswalk:red'])
+    expect(early.drive.scores[0].title).toBe('Did not stay stopped')
+  })
+
+  it('is Yellow for stopping on the crosswalk', () => {
+    const { drive, clear } = street()
+    upTo(drive, -1).wait(2)
+    clear()
+    drive.go(20, 10)
+    expect(drive.tiers).toEqual(['crosswalk:yellow'])
+  })
+
+  it('covers the lane beside, but not two lanes away or past a safety island', () => {
+    const beside = street(2)
+    beside.drive.go(120, 20)
+    expect(beside.drive.tiers).toEqual(['crosswalk:red'])
+
+    const far = street(5)
+    far.drive.go(120, 20)
+    expect(far.drive.tiers).toEqual([])
+
+    const island = street(2, { island: true })
+    island.drive.go(120, 20)
+    expect(island.drive.tiers).toEqual([])
+  })
+
+  it('does not grade someone who steps out too late to stop for', () => {
+    const people: { x: number; z: number; walk: NavCrosswalk }[] = []
+    const drive = new Drive([town(null)], null, { crossing: () => people })
+    upTo(drive, 2, 30)
+    people.push({ x: -1.75, z: -5, walk })
+    drive.go(30, 30)
+    expect(drive.tiers).toEqual([])
   })
 })
 
