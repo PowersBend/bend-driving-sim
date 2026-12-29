@@ -39,6 +39,19 @@ const RETURN_DELAY = 1
 const RETURN_SPEED = 1
 const RETURN_RESPONSE = 3
 
+/** The planning view: a three-quarter look down from a crane. */
+const CRANE_PITCH = 65 * deg
+const CRANE_HEIGHT = 55
+const CRANE_MAX_HEIGHT = 100
+const CRANE_SECONDS = 1.3
+const CRANE_PITCHES = [35 * deg, 86 * deg] as const
+const CRANE_DISTANCES = [25, 220] as const
+/** Farthest the view may slide from where it began. */
+const CRANE_ROAM = 320
+const CRANE_RESPONSE = 14
+/** Turned at least this far, the driver is looking to the side. */
+const GLANCE = 25 * deg
+
 /** Wraps an angle to -PI..PI, so turns always take the short way round. */
 function wrap(angle: number): number {
   return Math.atan2(Math.sin(angle), Math.cos(angle))
@@ -96,8 +109,22 @@ export class CameraRig {
   private viewPitch = new SmoothTurn()
   private idle = 0
   private locked = false
+  /** The view was turned back by reversing, not by the driver. */
+  private autoTurned = false
+  private rearLook: LookInput = {
+    left: false, right: false, back: true, dragging: false, dragX: 0, dragY: 0, stickX: 0, stickY: 0,
+  }
   private euler = new THREE.Euler(0, 0, 0, 'YXZ')
   private headTurn = new THREE.Quaternion()
+  private craneUp = false
+  /** 0 is the driving view and 1 the planning view. */
+  private craneBlend = 0
+  /** Where the crane is headed, and where it is. */
+  private craneGoal = { x: 0, z: 0, yaw: 0, pitch: CRANE_PITCH, distance: 60 }
+  private crane = { ...this.craneGoal }
+  private craneHome = { x: 0, y: 0, z: 0 }
+  private driveEye = new THREE.Vector3()
+  private driveTurn = new THREE.Quaternion()
 
   constructor(config: VehicleConfig) {
     this.eye = new THREE.Vector3(...config.driverEye)
@@ -114,6 +141,52 @@ export class CameraRig {
     this.locked = !this.locked
   }
 
+  /** Lifts the camera over a point, with `yaw` up the screen, higher if `span` meters of road need to fit. */
+  raise(x: number, y: number, z: number, yaw: number, span: number): void {
+    this.craneUp = true
+    this.craneHome = { x, y, z }
+    this.craneGoal = { x, z, yaw, pitch: CRANE_PITCH, distance: 0 }
+    this.craneGoal.distance = THREE.MathUtils.clamp((span + 22) / 0.85, CRANE_HEIGHT, CRANE_MAX_HEIGHT) / Math.sin(CRANE_PITCH)
+    // Tall, narrow screens see less road from side to side, so start a little higher.
+    if (this.camera.aspect < 0.8) this.craneGoal.distance *= 1.35
+    Object.assign(this.crane, this.craneGoal)
+  }
+
+  /** Swoops back down to the driving view. */
+  lower(): void {
+    this.craneUp = false
+  }
+
+  /** False while the camera is anywhere but the driving view. */
+  get grounded(): boolean {
+    return this.craneBlend === 0
+  }
+
+  /** True while the driver is looking to either side. */
+  get glancing(): boolean {
+    return !this.autoTurned && Math.abs(this.view === 'cockpit' ? this.headYaw.value : this.viewYaw.value) > GLANCE
+  }
+
+  /** Slides the planning view by a drag in pixels, so the road follows the finger. */
+  cranePan(dx: number, dy: number, viewHeight: number): void {
+    const { craneGoal: goal, craneHome: home } = this
+    const scale = (2 * goal.distance * Math.tan((this.camera.fov * deg) / 2)) / viewHeight
+    const right = -dx * scale
+    const up = (dy * scale) / Math.sin(goal.pitch)
+    const [sin, cos] = [Math.sin(goal.yaw), Math.cos(goal.yaw)]
+    goal.x = THREE.MathUtils.clamp(goal.x + sin * up - cos * right, home.x - CRANE_ROAM, home.x + CRANE_ROAM)
+    goal.z = THREE.MathUtils.clamp(goal.z + cos * up + sin * right, home.z - CRANE_ROAM, home.z + CRANE_ROAM)
+  }
+
+  craneOrbit(yaw: number, pitch: number): void {
+    this.craneGoal.yaw += yaw
+    this.craneGoal.pitch = THREE.MathUtils.clamp(this.craneGoal.pitch + pitch, ...CRANE_PITCHES)
+  }
+
+  craneZoom(factor: number): void {
+    this.craneGoal.distance = THREE.MathUtils.clamp(this.craneGoal.distance / factor, ...CRANE_DISTANCES)
+  }
+
   resize(width: number, height: number): void {
     this.camera.aspect = width / height
     this.updateFov()
@@ -123,6 +196,7 @@ export class CameraRig {
   snap(heading: number): void {
     this.heading = heading
     this.centerHead()
+    this.autoTurned = false
     this.orbitYaw = this.orbitPitch = 0
     this.viewYaw.set(0)
     this.viewPitch.set(0)
@@ -136,8 +210,35 @@ export class CameraRig {
 
   update(state: VehicleState, pose: GroundPose, rig: VehicleRig, look: LookInput, dt: number): void {
     this.heading += (state.heading - this.heading) * ease(CHASE_RESPONSE, dt)
-    if (this.view === 'cockpit') this.updateCockpit(rig, look, dt)
-    else this.updateChase(state, pose, look, dt)
+    // Reversing looks behind, like a backup camera, until the driver looks somewhere else.
+    const manual = look.left || look.right || look.back || look.dragging || look.stickX !== 0 || look.stickY !== 0
+    const reversing = state.gear === 'R' && !manual
+    if (reversing) this.autoTurned = true
+    else if (manual || Math.abs(this.view === 'cockpit' ? this.headYaw.value : this.viewYaw.value) <= GLANCE) this.autoTurned = false
+    const seen = reversing ? this.rearLook : look
+    if (this.view === 'cockpit') this.updateCockpit(rig, seen, dt)
+    else this.updateChase(state, pose, seen, dt)
+    this.updateCrane(dt)
+  }
+
+  /** Blends from the driving view just worked out to the planning view. */
+  private updateCrane(dt: number): void {
+    const step = dt / CRANE_SECONDS
+    this.craneBlend = THREE.MathUtils.clamp(this.craneBlend + (this.craneUp ? step : -step), 0, 1)
+    if (!this.craneBlend) return
+    const { crane, craneGoal, camera } = this
+    const follow = ease(CRANE_RESPONSE, dt)
+    for (const key of ['x', 'z', 'yaw', 'pitch', 'distance'] as const) crane[key] += (craneGoal[key] - crane[key]) * follow
+    this.driveEye.copy(camera.position)
+    this.driveTurn.copy(camera.quaternion)
+    const flat = crane.distance * Math.cos(crane.pitch)
+    camera.position.set(crane.x - Math.sin(crane.yaw) * flat, this.craneHome.y + crane.distance * Math.sin(crane.pitch),
+      crane.z - Math.cos(crane.yaw) * flat)
+    camera.quaternion.setFromEuler(this.euler.set(-crane.pitch, crane.yaw + Math.PI, 0))
+    if (this.craneBlend === 1) return
+    const t = THREE.MathUtils.smootherstep(this.craneBlend, 0, 1)
+    camera.position.lerpVectors(this.driveEye, camera.position, t)
+    camera.quaternion.slerpQuaternions(this.driveTurn, camera.quaternion, t)
   }
 
   private updateCockpit(rig: VehicleRig, look: LookInput, dt: number): void {

@@ -2,7 +2,7 @@
  * Which lanes lead where, and drivable paths through them. Shared by traffic and the ghost instructor.
  * No Three.js here, so tests can drive it.
  */
-import type { NavApproach, NavControl, NavCrosswalk, NavLane, NavLink, Point3, TileNav, TravelDirection } from './navTypes.ts'
+import type { NavApproach, NavControl, NavCrosswalk, NavLane, NavLink, NavSignalZone, Point3, TileNav, TravelDirection } from './navTypes.ts'
 import { planSignals, type SignalPlan } from './signalPhases.ts'
 
 /** A link driven one way. */
@@ -31,13 +31,29 @@ export interface ControlRef {
 export type Mark =
   | { kind: 'control'; s: number; ref: ControlRef; side: TurnSide }
   | { kind: 'walk'; s: number; walk: NavCrosswalk }
-  /** Signal `side` from `lead` meters before `s` until `end`. */
-  | { kind: 'turn'; s: number; end: number; lead: number; side: 'left' | 'right' }
+  /**
+   * Signal `side` from `lead` meters before `s` until `end`. The rules measure the signal from `begin`,
+   * and `room` is how much road the map leaves for it. `slight` bends and forks are courtesy signals only.
+   */
+  | { kind: 'turn'; s: number; end: number; lead: number; side: 'left' | 'right'; begin: number; room: number; slight: boolean }
+
+/** What a driver needs to know about a path. `s` is meters along it. */
+export interface DrivePath {
+  readonly end: number
+  readonly complete: boolean
+  readonly marks: readonly Mark[]
+  sample(s: number, out: { x: number; y: number; z: number; heading: number }): void
+  speedAt(s: number, ahead: number, decel?: number): number
+}
 
 /** ORS 811.335: at least the last 100 feet. */
 export const SIGNAL_LEAD = 30.48
 /** Roundabout exits are close together, so the signal starts just past the exit before. */
 const RING_EXIT_LEAD = 14
+/** Lines this close together belong to one intersection, as in the rules. */
+const SAME_JUNCTION = 25
+/** The rules count a turn once the car has come around 60 degrees. Lane headings are rough, so allow for that. */
+const FULL_TURN = (50 * Math.PI) / 180
 const SPACING = 2
 const MPH = 0.44704
 /** Sideways acceleration that other drivers are content with. */
@@ -66,6 +82,7 @@ export class RoadNetwork {
   private out = new Map<string, Leg[]>()
   private controls = new Map<string, ControlRef>()
   private walks = new Map<string, NavCrosswalk[]>()
+  private zones = new Map<string, NavSignalZone>()
   readonly crosswalks: NavCrosswalk[] = []
 
   load(tiles: Iterable<TileNav>): void {
@@ -73,6 +90,7 @@ export class RoadNetwork {
     this.out.clear()
     this.controls.clear()
     this.walks.clear()
+    this.zones.clear()
     this.crosswalks.length = 0
     for (const nav of tiles) {
       for (const link of nav.links) this.links.set(link.id, link)
@@ -82,6 +100,7 @@ export class RoadNetwork {
           this.controls.set(`${approach.link}:${approach.direction}`, { control, approach, index, plan })
         })
       }
+      for (const zone of nav.signalZones) this.zones.set(`${zone.link}:${zone.direction}`, zone)
       for (const walk of nav.crosswalks) {
         this.crosswalks.push(walk)
         const list = this.walks.get(walk.link)
@@ -104,6 +123,10 @@ export class RoadNetwork {
 
   control(leg: Leg): ControlRef | undefined {
     return this.controls.get(legKey(leg))
+  }
+
+  signalZone(leg: Leg): NavSignalZone | undefined {
+    return this.zones.get(legKey(leg))
   }
 
   crosswalksOn(link: NavLink): readonly NavCrosswalk[] {
@@ -159,7 +182,7 @@ interface Pending {
  * A path along lanes that grows as it is driven. `s` is meters from where it began and never restarts,
  * so a position stays valid while the path behind it is thrown away.
  */
-export class Route {
+export class Route implements DrivePath {
   private x: number[] = []
   private y: number[] = []
   private z: number[] = []
@@ -293,9 +316,18 @@ export class Route {
     this.pending = { leg: next, lane: target, from: into, next: after }
 
     if (leg.link.roundabout && !next.link.roundabout) {
-      this.marks.push({ kind: 'turn', s: legEnd, end: this.end + 4, lead: RING_EXIT_LEAD, side: 'right' })
+      this.marks.push({ kind: 'turn', s: legEnd, end: this.end + 4, lead: RING_EXIT_LEAD, side: 'right', begin: legEnd, room: Infinity, slight: false })
     } else if (next.side !== 'straight' && !next.link.roundabout && !leg.link.roundabout) {
-      this.marks.push({ kind: 'turn', s: lineS === lineS ? lineS : legEnd, end: this.end, lead: SIGNAL_LEAD, side: next.side })
+      const s = lineS === lineS ? lineS : legEnd
+      const zone = this.network.signalZone(leg)
+      const edge = zone?.points[zone.points.length - 1]
+      // Between the halves of a divided road, the turn began at the light before it.
+      const light = this.marks.find((m) => m.kind === 'control' && !!m.ref.plan && m.s < startS && m.s > legEnd - SAME_JUNCTION)
+      const begin = light ? light.s : edge ? place(projectOn(points, edge[0], edge[2]).s) : s
+      this.marks.push({
+        kind: 'turn', s, end: this.end, lead: SIGNAL_LEAD, side: next.side, begin, room: zone && !zone.complete ? zone.length : Infinity,
+        slight: Math.abs(next.bend) < FULL_TURN || (!light && !zone?.turns.includes(next.side)),
+      })
     }
     this.marks.sort((a, b) => a.s - b.s)
   }

@@ -43,3 +43,69 @@ describe('steering', () => {
     expect(hold(0, 1).state.yawRate).toBeCloseTo(0, 6)
   })
 })
+
+describe('shifting with the pedals', () => {
+  const pedals = (throttle: number, brake: number): DriveInput => ({ steer: 0, throttle, brake, analogSteer: false })
+  const OFF = pedals(0, 0)
+  const GAS = pedals(1, 0)
+  const BRAKE = pedals(0, 1)
+
+  function run(car: VehiclePhysics, input: DriveInput, seconds: number): void {
+    for (let t = 0; t < seconds; t += PHYSICS_DT) car.step(input)
+  }
+
+  /** A car that has stopped and lifted off the pedals. */
+  function resting(): VehiclePhysics {
+    const car = new VehiclePhysics(NORDIC_CX90)
+    run(car, OFF, 0.2)
+    return car
+  }
+
+  it('stays in Drive while the brake is held through a stop', () => {
+    const car = resting()
+    run(car, GAS, 3)
+    run(car, BRAKE, 8)
+    expect(car.state.gear).toBe('D')
+    expect(car.state.speed).toBe(0)
+  })
+
+  it('ignores a short press', () => {
+    const car = resting()
+    run(car, BRAKE, 0.25)
+    run(car, OFF, 0.5)
+    expect(car.state.gear).toBe('D')
+  })
+
+  it('backs up after a fresh press, to about 12 mph', () => {
+    const car = resting()
+    run(car, BRAKE, 8)
+    expect(car.state.gear).toBe('R')
+    expect(-car.state.speed / MPH).toBeGreaterThan(10)
+    expect(-car.state.speed / MPH).toBeLessThan(12.1)
+  })
+
+  it('stops on the gas pedal, then drives forward', () => {
+    const car = resting()
+    run(car, BRAKE, 3)
+    run(car, GAS, 0.1)
+    expect(car.state.gear).toBe('R')
+    run(car, GAS, 4)
+    expect(car.state.gear).toBe('D')
+    expect(car.state.speed).toBeGreaterThan(1)
+  })
+
+  it('rewinds the gear with everything else', () => {
+    const car = resting()
+    run(car, OFF, 6)
+    run(car, BRAKE, 2)
+    car.rewind()
+    expect(car.state.gear).toBe('D')
+  })
+
+  it('never shifts for a driver with automatic shifting off', () => {
+    const car = resting()
+    car.autoShift = false
+    run(car, BRAKE, 2)
+    expect(car.state.gear).toBe('D')
+  })
+})

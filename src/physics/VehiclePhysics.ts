@@ -28,6 +28,10 @@ export interface VehicleState {
   rollRate: number
   wheelSpin: number
   gear: Gear
+  /** Stopped in Drive with both pedals up, so the next brake press means reverse. */
+  reverseReady: boolean
+  /** Seconds that press has been held. */
+  reverseHold: number
   signal: SignalState
   /** Set once the wheel has turned far enough for the signal to self-cancel. */
   signalArmed: boolean
@@ -52,6 +56,12 @@ const CRAWL_SPEEDS = [5 * MPH, 15 * MPH] as const
 const FAST_SPEEDS = [30 * MPH, 55 * MPH] as const
 const ANALOG_STEER_RATE = 240 * DEG
 const SHIFT_MAX_SPEED = 0.3
+/** Below this the car is standing still. */
+const AT_REST = 0.1
+const PEDAL_UP = 0.05
+const PEDAL_DOWN = 0.3
+/** How long the brake is held, after a stop, to select reverse. */
+const REVERSE_HOLD = 0.4
 const SIGNAL_ARM_ANGLE = 6 * DEG
 const SIGNAL_CANCEL_ANGLE = 2 * DEG
 const SIGNAL_PERIOD = 0.7
@@ -71,10 +81,12 @@ export class VehiclePhysics {
   readonly state: VehicleState = {
     x: 0, z: 0, y: 0, heading: 0, speed: 0, yawRate: 0, steerAngle: 0, throttle: 0, brake: 0,
     pitch: 0, pitchRate: 0, roll: 0, rollRate: 0, wheelSpin: 0,
-    gear: 'D', signal: 'off', signalArmed: false, signalClock: 0,
+    gear: 'D', reverseReady: false, reverseHold: 0, signal: 'off', signalArmed: false, signalClock: 0,
   }
   /** Set by the world wiring; without it the car drives through everything. */
   collider: BuildingCollider | null = null
+  /** Lets the pedals shift between Drive and Reverse. Off for a driver that never backs up. */
+  autoShift = true
   private before = { x: 0, z: 0, heading: 0, speed: 0 }
   private history = new RewindBuffer<VehicleState>(Math.round(REWIND_SECONDS / PHYSICS_DT))
 
@@ -91,7 +103,10 @@ export class VehiclePhysics {
     this.history.push(this.state)
     const dt = PHYSICS_DT
     this.stepSteering(input, dt)
-    const accel = this.stepSpeed(input, dt)
+    if (this.autoShift) this.stepShift(input, dt)
+    // In reverse the pedals trade places: the brake pedal backs the car up, and the gas pedal stops it.
+    const backing = this.state.gear === 'R'
+    const accel = this.stepSpeed(backing ? input.brake : input.throttle, backing ? input.throttle : input.brake, dt)
     const { x, z, heading, speed } = this.state
     Object.assign(this.before, { x, z, heading, speed })
     this.stepMotion(dt)
@@ -113,7 +128,38 @@ export class VehiclePhysics {
 
   toggleGear(): void {
     const s = this.state
-    if (Math.abs(s.speed) <= SHIFT_MAX_SPEED) s.gear = s.gear === 'D' ? 'R' : 'D'
+    if (Math.abs(s.speed) <= SHIFT_MAX_SPEED) this.shift(s.gear === 'D' ? 'R' : 'D')
+  }
+
+  private shift(gear: Gear): void {
+    const s = this.state
+    s.gear = gear
+    s.reverseReady = false
+    // Whatever was on the pedals meant something else in the old gear.
+    s.reverseHold = s.throttle = s.brake = 0
+  }
+
+  /**
+   * Stop, lift off the brake, then press and hold it to back up. Holding on through a stop never does,
+   * so waiting at a stop sign is safe. The gas pedal returns to Drive once the car is at rest.
+   */
+  private stepShift(input: DriveInput, dt: number): void {
+    const s = this.state
+    const still = Math.abs(s.speed) < AT_REST
+    if (s.gear === 'R') {
+      if (still && input.throttle > PEDAL_UP && input.brake <= PEDAL_UP) this.shift('D')
+      return
+    }
+    if (!still || input.throttle > PEDAL_UP) {
+      s.reverseReady = false
+      s.reverseHold = 0
+    } else if (input.brake <= PEDAL_UP) {
+      s.reverseReady = true
+      s.reverseHold = 0
+    } else if (s.reverseReady && input.brake >= PEDAL_DOWN) {
+      s.reverseHold += dt
+      if (s.reverseHold >= REVERSE_HOLD) this.shift('R')
+    }
   }
 
   toggleSignal(side: 'left' | 'right'): void {
@@ -159,11 +205,11 @@ export class VehiclePhysics {
     return Math.min(this.maxSteerAngle, a0 * (speed / v0) ** (Math.log(a1 / a0) / Math.log(v1 / v0)))
   }
 
-  private stepSpeed(input: DriveInput, dt: number): number {
+  private stepSpeed(throttle: number, brake: number, dt: number): number {
     const s = this.state
     const c = this.config
-    s.throttle = lag(s.throttle, input.throttle, THROTTLE_LAG, dt)
-    s.brake = lag(s.brake, input.brake, BRAKE_LAG, dt)
+    s.throttle = lag(s.throttle, throttle, THROTTLE_LAG, dt)
+    s.brake = lag(s.brake, brake, BRAKE_LAG, dt)
 
     const before = s.speed
     const speed = Math.abs(before)

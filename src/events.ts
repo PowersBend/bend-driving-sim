@@ -12,6 +12,7 @@ export type Action =
   | 'toggleDebugHud'
   | 'toggleMap'
   | 'ghostDemo'
+  | 'togglePlanner'
 
 export interface Telemetry {
   speedMph: number
@@ -67,6 +68,63 @@ export interface FeedbackSettings {
   voice: boolean
 }
 
+export type PinKind = 'signalLeft' | 'signalRight' | 'fullStop' | 'yield' | 'mirrors'
+
+/** An action the learner pinned to her planned route. */
+export interface PlanPin {
+  id: number
+  kind: PinKind
+  /** Meters along the plan where the front bumper should be. */
+  s: number
+  x: number
+  y: number
+  z: number
+  heading: number
+  /** How well it is placed while planning, or how well it was done while driving. Null if not judged. */
+  tier: ScoreTier | null
+  /** Short enough to float beside the pin, such as "108 ft". */
+  label: string
+  note: string
+  /** The ghost has carried it out. */
+  lit: boolean
+}
+
+/** Something the law asks for that has no pin. */
+export interface MissingPin {
+  kind: PinKind
+  x: number
+  y: number
+  z: number
+}
+
+/** 'driving' means her plan is on the road and being graded. */
+export type PlannerPhase = 'off' | 'planning' | 'preview' | 'driving'
+
+export interface PlannerView {
+  phase: PlannerPhase
+  hasRoute: boolean
+  /** The chip waiting to be placed. */
+  armed: PinKind | null
+  selected: number | null
+  pins: readonly PlanPin[]
+  missing: readonly MissingPin[]
+  tip: string
+}
+
+export type PlannerCommand =
+  | { type: 'arm'; kind: PinKind }
+  /** A chip dragged over the view, in client pixels. */
+  | { type: 'dragChip' | 'dropChip'; kind: PinKind; x: number; y: number }
+  | { type: 'clear' | 'remove' | 'preview' | 'drive' }
+
+/** One planned action, graded against how it was driven. Separate from the Oregon scores. */
+export interface PlanStep {
+  tier: ScoreTier
+  percent: number
+  title: string
+  detail: string
+}
+
 interface EventMap {
   action: Action
   /** The driver picked a control mode. */
@@ -92,6 +150,9 @@ interface EventMap {
   demoChanged: boolean
   /** A line from the ghost instructor, shown and read aloud. */
   coach: string
+  plannerChanged: PlannerView
+  plannerCommand: PlannerCommand
+  planStep: PlanStep
 }
 
 type Handler<K extends keyof EventMap> = (payload: EventMap[K]) => void
@@ -114,6 +175,9 @@ export class EventBus {
     densityChanged: new Set(),
     demoChanged: new Set(),
     coach: new Set(),
+    plannerChanged: new Set(),
+    plannerCommand: new Set(),
+    planStep: new Set(),
   }
 
   on<K extends keyof EventMap>(event: K, handler: Handler<K>): void {

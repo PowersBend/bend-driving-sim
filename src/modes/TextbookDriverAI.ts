@@ -7,7 +7,7 @@ import type { EventBus } from '../events.ts'
 import { PHYSICS_DT, VehiclePhysics } from '../physics/VehiclePhysics.ts'
 import type { VehicleConfig } from '../physics/vehicles.ts'
 import {
-  lanesOf, legKey, projectOn, RoadNetwork, Route, wrap, type Choice, type Leg, type Mark,
+  lanesOf, legKey, projectOn, RoadNetwork, Route, wrap, type Choice, type DrivePath, type Leg, type Mark,
 } from '../world/laneGraph.ts'
 import type { NavApproach } from '../world/navTypes.ts'
 import { leftLight, throughLight } from '../world/signalPhases.ts'
@@ -20,6 +20,19 @@ export interface Surroundings {
   crossingBusy(walkId: string): boolean
 }
 
+/** Something to do at a point along a planned path. */
+export interface PlannedAction {
+  id: number
+  /** Where the front bumper should be. */
+  s: number
+  /** Turns this signal on, until `until`. */
+  signal?: { side: 'left' | 'right'; until: number }
+  /** Comes to a full stop here, where there is no stop line to do it for. */
+  stop?: boolean
+}
+
+const NOBODY: Surroundings = { conflict: () => false, vehicles: [], crossingBusy: () => false }
+
 /** How far the front bumper stops before a line. */
 const BEFORE_LINE = 0.9
 const STOP_HOLD = 1.8
@@ -31,19 +44,29 @@ const TURN_SPEED = 3.5
 const LOOK = 45
 const BRAKING = 1.6
 const MAX_SECONDS = 90
+const MAX_PLAN_SECONDS = 400
 const GIVE_UP = 260
 
 export class TextbookDriverAI {
   readonly physics: VehiclePhysics
   active = false
   private bus: EventBus
+  private streets: Surroundings
   private around: Surroundings
-  private route: Route | null = null
+  private route: DrivePath | null = null
+  /** The learner's own actions, when previewing her plan. Signals then come only from these. */
+  private plan: PlannedAction[] | null = null
+  private onAction: (id: number) => void = () => {}
+  private planned = 0
+  private planSignal: PlannedAction['signal'] | null = null
+  private planStopped = 0
   private input: DriveInput = { steer: 0, throttle: 0, brake: 0, analogSteer: true }
   private s = 0
   private finish = 0
   private cleared = 0
   private stopped = 0
+  /** The light it has decided to stop at, so it does not change its mind as it slows down. */
+  private stoppingAt = NaN
   private elapsed = 0
   private said = new Set<string>()
   private demos = 0
@@ -51,8 +74,10 @@ export class TextbookDriverAI {
 
   constructor(bus: EventBus, config: VehicleConfig, around: Surroundings) {
     this.bus = bus
-    this.around = around
+    this.streets = this.around = around
     this.physics = new VehiclePhysics(config)
+    // Its pedals are only ever for going forward.
+    this.physics.autoShift = false
   }
 
   /** Begins a demonstration from the lane the player is in. False if the player is not on a road. */
@@ -98,28 +123,52 @@ export class TextbookDriverAI {
       if (line > found.s - 2) from = Math.max(0, Math.min(from, line - RUN_UP))
     }
 
-    this.route = new Route(network, leg, lane, from, choose)
-    this.route.extend(380)
+    const route = new Route(network, leg, lane, from, choose)
+    route.extend(380)
     // Only what lies ahead; a line already crossed is no demonstration.
-    const turn = this.route.marks.find((m): m is Extract<Mark, { kind: 'turn' }> => m.kind === 'turn' && m.end > 12)
-    const control = this.route.marks.find((m) => m.kind === 'control' && m.s > 12)
+    const turn = route.marks.find((m): m is Extract<Mark, { kind: 'turn' }> => m.kind === 'turn' && m.end > 12)
+    const control = route.marks.find((m) => m.kind === 'control' && m.s > 12)
     this.finish = Math.min(360, turn ? turn.end + AFTER : control ? control.s + 60 : 180)
 
-    this.route.sample(0, this.point)
-    this.physics.placeAt(this.point.x, this.point.y, this.point.z, this.point.heading)
+    this.begin(route)
     this.physics.state.speed = Math.min(4, leg.link.speedMph * 0.3)
+    this.say('start', 'Watch the gold car. This is the textbook way through.')
+    return true
+  }
+
+  /**
+   * Drives a planned path on an empty street, signaling only where the plan says to, so a late signal
+   * looks late. It still obeys every sign and light. `onAction` is told as each action is carried out.
+   */
+  startPlan(path: DrivePath, actions: readonly PlannedAction[], onAction: (id: number) => void): void {
+    this.stop()
+    this.around = NOBODY
+    this.plan = [...actions].sort((a, b) => a.s - b.s)
+    this.onAction = onAction
+    this.planned = this.planStopped = 0
+    this.planSignal = null
+    this.finish = path.end - 1
+    this.begin(path)
+    this.say('start', 'Watch the gold car drive your plan.')
+  }
+
+  private begin(path: DrivePath): void {
+    this.route = path
+    path.sample(0, this.point)
+    this.physics.placeAt(this.point.x, this.point.y, this.point.z, this.point.heading)
     this.s = this.cleared = this.stopped = this.elapsed = 0
+    this.stoppingAt = NaN
     this.said.clear()
     this.active = true
     this.bus.emit('demoChanged', true)
-    this.say('start', 'Watch the gold car. This is the textbook way through.')
-    return true
   }
 
   stop(): void {
     if (!this.active) return
     this.active = false
     this.route = null
+    this.plan = null
+    this.around = this.streets
     this.bus.emit('demoChanged', false)
   }
 
@@ -141,10 +190,11 @@ export class TextbookDriverAI {
     for (const mark of route.marks) {
       if (mark.kind === 'turn') {
         if (front >= mark.s - mark.lead && this.s <= mark.end) {
-          signal = mark.side
+          if (!this.plan) signal = mark.side
           // Slow from before the corner until the car is straight again.
           if (this.s >= mark.end - 24) target = Math.min(target, TURN_SPEED)
           else if (mark.lead >= 20 && front > mark.s - 18) target = Math.min(target, TURN_SPEED + 2)
+          if (this.plan) continue
           if (mark.lead < 20) this.say('exit', 'Signaling right to leave the roundabout.')
           else this.say(`signal:${mark.side}`, `Signaling ${mark.side}, a hundred feet before the turn.`)
         }
@@ -155,6 +205,10 @@ export class TextbookDriverAI {
       const stop = this.hold(mark, mark.s - front, time, speed)
       if (stop !== null) gap = Math.min(gap, Math.max(0, stop))
     }
+    if (this.plan) {
+      gap = Math.min(gap, this.followPlan(this.plan, front, speed))
+      signal = this.planSignal?.side ?? 'off'
+    }
     // Aims a little short, so the lag in the pedals does not carry it past.
     if (gap !== Infinity) target = Math.min(target, gap < 0.6 ? 0 : Math.sqrt(2 * BRAKING * (gap - 0.4)))
     this.drive(route, target, speed)
@@ -164,12 +218,38 @@ export class TextbookDriverAI {
       else this.physics.toggleSignal(signal)
     }
 
-    const far = Math.hypot(car.x - player.x, car.z - player.z) > GIVE_UP
-    if (far || this.elapsed > MAX_SECONDS || this.s >= this.finish || (route.complete && this.s >= route.end - 4)) this.stop()
+    const far = !this.plan && Math.hypot(car.x - player.x, car.z - player.z) > GIVE_UP
+    if (far || this.elapsed > (this.plan ? MAX_PLAN_SECONDS : MAX_SECONDS) || this.s >= this.finish || (route.complete && this.s >= route.end - 4)) this.stop()
+  }
+
+  /** Carries out the learner's actions in order. Returns the room left before a stop she asked for. */
+  private followPlan(plan: PlannedAction[], front: number, speed: number): number {
+    if (this.planSignal && this.s > this.planSignal.until) this.planSignal = null
+    let action = plan[this.planned]
+    // Cars stop a little short, so an action counts as reached just before its point.
+    while (action && !action.stop && front >= action.s - (action.signal ? 0 : 1)) {
+      if (action.signal) {
+        this.planSignal = action.signal
+        this.say(`signal:${action.id}`, `Signaling ${action.signal.side}, where your plan says to.`)
+      }
+      this.onAction(action.id)
+      action = plan[++this.planned]
+    }
+    if (!action?.stop || action.s - front > LOOK) return Infinity
+    if (speed < 0.1 && action.s - front < 2.5) {
+      if (!this.planStopped) this.onAction(action.id)
+      this.planStopped += PHYSICS_DT
+      if (this.planStopped >= STOP_HOLD) {
+        this.planStopped = 0
+        this.planned++
+        return Infinity
+      }
+    }
+    return Math.max(0, action.s - front)
   }
 
   /** Keeps `s` at the point on the path beside the car. */
-  private follow(route: Route): void {
+  private follow(route: DrivePath): void {
     const { x, z } = this.physics.state
     let best = Infinity
     let at = this.s
@@ -185,7 +265,7 @@ export class TextbookDriverAI {
   }
 
   /** Steers at a point ahead on the path and works the pedals toward a speed. */
-  private drive(route: Route, target: number, speed: number): void {
+  private drive(route: DrivePath, target: number, speed: number): void {
     const car = this.physics.state
     const { wheelbase } = this.physics.config
     const reach = 2.6 + speed * 0.35
@@ -213,7 +293,7 @@ export class TextbookDriverAI {
   }
 
   /** Room left behind whatever is in the lane ahead. */
-  private traffic(route: Route): number {
+  private traffic(route: DrivePath): number {
     const half = this.physics.config.length / 2
     const car = this.physics.state
     const near = this.around.vehicles.filter((v) => Math.hypot(v.x - car.x, v.z - car.z) < 40)
@@ -259,7 +339,10 @@ export class TextbookDriverAI {
         this.say('red', 'Red light. Stopping completely behind the white line.')
         return stop
       }
-      if (light === 'yellow' && stop > (speed * speed) / (2 * 3)) return stop
+      if (light === 'yellow' && (this.stoppingAt === mark.s || stop > (speed * speed) / (2 * 3))) {
+        this.stoppingAt = mark.s
+        return stop
+      }
       const unprotected = side === 'left' && light !== 'yellow' && (!arrow || light === 'flashing_yellow')
       if (unprotected && this.around.conflict(approach, 'turnLeft')) {
         this.say('oncoming', arrow ? 'Flashing yellow arrow. Oncoming traffic goes first.' : 'Turning left, so oncoming traffic goes first.')

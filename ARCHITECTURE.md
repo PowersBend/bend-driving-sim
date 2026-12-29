@@ -15,6 +15,7 @@ modes/TextbookDriverAI --DriveInput--> its own VehiclePhysics
 - `DriveInput` is the same for every device: steer (-1 left to +1 right), throttle and brake (0 to 1), and whether steering is analog.
 - `LookInput` (look keys, pointer drag, D-pad, gamepad stick) goes from `InputManager` to `CameraRig` through `main.ts`. `LookControls` runs beside whichever source is active and is disposed with it. In touch mode, look drags must start in the top 60% of the view. D-pad layouts live in the `GamepadInput` profiles.
 - The control mode is detected, not asked for: a connected wheel or gamepad, else touch on a coarse pointer, else keyboard (`controls/detectMode.ts`). It follows a pad being plugged in or out until the driver picks a mode in the Controls panel. `main.ts` emits `modeChanged`.
+- Shifting is in `VehiclePhysics`, so every control mode gets it: stop, release the brake, then hold it to back up (about 12 mph at most), and press gas at rest to drive. Holding the brake through a stop never shifts. In Reverse the camera looks behind unless the driver is looking elsewhere. The ghost has `autoShift` off.
 - One-shot commands (signals, rewind, camera, gear, HUD, map) travel as `action` events, so keys, paddles and HUD buttons share one path.
 
 ## Modules
@@ -44,7 +45,13 @@ modes/TextbookDriverAI --DriveInput--> its own VehiclePhysics
 | `src/rules/RoadContext.ts` | Stage 4 | Nav data near the car, indexed for the rules |
 | `src/rules/InstructorFeedback.ts` | Stage 4 | Synthesized relay clicks and chimes, spoken tips, mascot unlock |
 | `src/modes/TextbookDriverAI.ts` | Stage 5 | Ghost instructor (`G`); drawn with `world/ghostModel.ts` |
-| `src/modes/` | Planned | Tutorial Planner, Guided GPS, Exam GPS, Free Drive |
+| `src/controls/PlannerPointer.ts` | Stage 6 | Planner mouse, touch and keys; mounted in place of the driving controls |
+| `src/modes/SketchPlanner.ts` | Stage 6 | Planner state: sketch, pins, preview, drive (`P`) |
+| `src/modes/planPath.ts` | Stage 6 | Matches a sketch to lanes, builds the spline, judges pin placement |
+| `src/modes/PlanGrader.ts` | Stage 6 | Compares driving with the learner's pins |
+| `src/world/PlanOverlay.ts` | Stage 6 | Route ribbon and pin markers |
+| `src/ui/PlannerToolbar.ts` | Stage 6 | Plan Route button, pin chips and planner buttons |
+| `src/modes/` | Planned | Guided GPS, Exam GPS, Free Drive |
 | `src/ui/` | Stage 1 (partial) | Controls panel, debug HUD, rewind and demo buttons, city map (`CityMap.ts`), score toast (`ScoreToast.ts`) |
 
 ## City map
@@ -101,6 +108,14 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 ## Ghost instructor
 It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and is never graded or collided with. A test has the rules engine grade it across the baked map and expects all Gold, so a change to the rules or the lane paths shows up there.
 
+## Route planner
+- **Pausing:** physics, traffic, pedestrians and the signal clock stop while it is open, and stay stopped until the camera is back down. Like the map, it is a user-opened overlay.
+- **Matching:** a shortest-path search over (sketch point, lane) finds the connected legal lanes nearest the sketch. `PlannedPath` is a Catmull-Rom spline through points on their centerlines, and has the same `DrivePath` interface as `Route`, so the ghost can drive either.
+- **Distances:** a pin marks where the front bumper should be. Signal feet are measured to where the rules engine measures them, the stop line or junction edge, not the apex. Tiers come from `rules/rules.ts`. Slight bends the engine does not grade as turns need no signal.
+- **Preview:** the ghost signals only where the pins say, but obeys every sign and light. The street is empty and the lights run on a separate clock, so the real one does not move.
+- **Grading:** `PlanGrader` answers "did I do what I planned?" and never enters the Oregon average. `OregonRulesEngine` grades the same drive separately. Rewind restores both.
+- **Tests:** sketches across the baked map are pinned, driven by the ghost and graded by both graders.
+
 ## Planned systems
 - **HUD layers:** three event-driven layers totaling under 15% of the screen, clear of the center windshield.
 
@@ -110,6 +125,6 @@ It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and
 3. **Stage 3, Bend Starter Slice:** streamed tiles from Downtown to Pilot Butte and Reed Market, with nav data.
 4. **Stage 4, rules:** DMV scoring and audio feedback.
 5. **Stage 5, a living town:** traffic, cyclists, pedestrians, solid buildings and the Ghost Instructor.
-6. **Stage 6, modes:** Guided and Exam GPS, and the Sketch-to-Spline planner.
+6. **Stage 6, modes:** the Sketch-to-Spline planner (done), then Guided and Exam GPS.
 7. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
 8. **Release:** GitHub Pages hosting with offline PWA support.

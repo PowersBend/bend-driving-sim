@@ -4,7 +4,10 @@ import { autoDetectMode } from './controls/detectMode.ts'
 import { describeGamepad } from './controls/GamepadInput.ts'
 import { InputManager } from './controls/InputManager.ts'
 import type { ControlMode } from './controls/types.ts'
+import { PlannerPointer } from './controls/PlannerPointer.ts'
 import { EventBus, type SpawnPoint, type TrafficDensity } from './events.ts'
+import { nextJunction } from './modes/planPath.ts'
+import { SketchPlanner } from './modes/SketchPlanner.ts'
 import { TextbookDriverAI } from './modes/TextbookDriverAI.ts'
 import { BuildingCollider } from './physics/buildingCollision.ts'
 import { PHYSICS_DT, VehiclePhysics, type VehicleState } from './physics/VehiclePhysics.ts'
@@ -12,8 +15,10 @@ import { DEFAULT_VEHICLE } from './physics/vehicles.ts'
 import { InstructorFeedback } from './rules/InstructorFeedback.ts'
 import { OregonRulesEngine } from './rules/OregonRulesEngine.ts'
 import { DebugHud } from './ui/DebugHud.ts'
+import { GearBadge } from './ui/GearBadge.ts'
 import { DemoButton } from './ui/DemoButton.ts'
 import { ModeSelector } from './ui/ModeSelector.ts'
+import { PlannerToolbar } from './ui/PlannerToolbar.ts'
 import { RewindButton } from './ui/RewindButton.ts'
 import { ScoreToast } from './ui/ScoreToast.ts'
 import { CityMap } from './ui/CityMap.ts'
@@ -26,6 +31,7 @@ import { PedestrianManager } from './world/PedestrianManager.ts'
 import { TrafficManager, type Obstacle } from './world/TrafficManager.ts'
 import { HorizonRing } from './world/HorizonRing.ts'
 import { IntersectionProps } from './world/IntersectionProps.ts'
+import { PlanOverlay } from './world/PlanOverlay.ts'
 import { TileStreamer } from './world/TileStreamer.ts'
 import { VehicleRig, type GroundPose } from './world/VehicleRig.ts'
 
@@ -82,6 +88,8 @@ const ghost = new TextbookDriverAI(bus, DEFAULT_VEHICLE, {
   },
   crossingBusy: (walk) => pedestrians.blocking(walk),
 })
+const planner = new SketchPlanner(bus, traffic.network, ghost, DEFAULT_VEHICLE.length)
+const planOverlay = new PlanOverlay((x, z, from) => tiles.heightAt(x, z, from))
 /** The player's car as the others see it. */
 const playerCar: Obstacle = {
   x: 0, z: 0, heading: 0, speed: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width,
@@ -94,7 +102,7 @@ let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICL
 let ghostRig = new VehicleRig(ghostModel(createPlaceholderModel(DEFAULT_VEHICLE)), DEFAULT_VEHICLE)
 ghostRig.root.visible = false
 const cameras = new CameraRig(DEFAULT_VEHICLE)
-scene.add(horizon.group, tiles.group, props.group, traffic.group, pedestrians.group, rig.root, ghostRig.root)
+scene.add(horizon.group, tiles.group, props.group, traffic.group, pedestrians.group, rig.root, ghostRig.root, planOverlay.group)
 loadVehicleModel(DEFAULT_VEHICLE)
   .then((model) => {
     // Copied first, because the rig takes the model apart.
@@ -137,6 +145,7 @@ function setMapOpen(open: boolean): void {
 function spawnAt({ x, y, z, heading }: SpawnPoint): void {
   physics.placeAt(x, y, z, heading)
   rules.reset()
+  planner.forget()
   ghost.stop()
   traffic.reset()
   pedestrians.reset()
@@ -158,9 +167,14 @@ function applyMode(mode: ControlMode): void {
   bus.emit('modeChanged', mode)
 }
 bus.on('action', (action) => {
+  if (planner.open) {
+    if (action === 'togglePlanner') planner.close()
+    return
+  }
   if (action === 'toggleMap') setMapOpen(!mapOpen)
   // The map also pauses driving.
   else if (mapOpen) return
+  else if (action === 'togglePlanner') openPlanner()
   else if (action === 'signalLeft') physics.toggleSignal('left')
   else if (action === 'signalRight') physics.toggleSignal('right')
   else if (action === 'toggleGear') physics.toggleGear()
@@ -169,6 +183,7 @@ bus.on('action', (action) => {
   else if (action === 'toggleLookLock') cameras.toggleLookLock()
   else if (action === 'rewind' && physics.rewind()) {
     rules.rewind()
+    planner.rewind()
     // Everyone else goes back to the same moment on the signal clock.
     traffic.rewindTo(rules.time)
     pedestrians.rewindTo(rules.time)
@@ -178,6 +193,7 @@ bus.on('action', (action) => {
   }
 })
 new DebugHud(ui, bus)
+new GearBadge(ui, bus)
 const toolbar = document.createElement('div')
 toolbar.className = 'hud-toolbar'
 ui.append(toolbar)
@@ -185,6 +201,7 @@ new ModeSelector(toolbar, bus)
 new CityMap(toolbar, ui, bus, loadCityMap)
 new RewindButton(toolbar, bus)
 new DemoButton(toolbar, bus)
+new PlannerToolbar(toolbar, ui, bus)
 new ScoreToast(ui, bus)
 bus.on('mascotUnlocked', () => {
   mascotUnlocked = true
@@ -225,6 +242,115 @@ function toggleDemo(): void {
   }
   updatePlayerCar()
   if (!ghost.start(traffic.network, playerCar)) bus.emit('coach', 'Drive onto a street, facing the way traffic goes, then ask again.')
+}
+
+// -- the route planner
+
+/** Mounted only while planning. */
+let pointer: PlannerPointer | null = null
+/** Runs the lights during a preview, while the real clock stands still. */
+let previewTime = 0
+let previewClock = 0
+/** How close, in pixels, a press must be to pick up a pin. */
+const PICK_PIXELS = 30
+const ORBIT_SPEED = 0.005
+
+function openPlanner(): void {
+  // Wait for the last swoop to finish, and for a road to plan on.
+  if (!cameras.grounded || !tiles.ready(physics.state.x, physics.state.z)) return
+  ghost.stop()
+  const { x, y, z, heading } = physics.state
+  const ahead = nextJunction(traffic.network, physics.state)
+  // Midway, so the car and the intersection are both in view.
+  cameras.raise(x + (ahead.x - x) * 0.44, y, z + (ahead.z - z) * 0.44, heading, Math.hypot(ahead.x - x, ahead.z - z))
+  planner.start(physics.state)
+}
+
+const ray = new THREE.Raycaster()
+const pixel = new THREE.Vector2()
+
+/** The spot on the road under a point on the screen. */
+function groundAt(x: number, y: number): { x: number; z: number; reach: number } | null {
+  pixel.set((x / innerWidth) * 2 - 1, 1 - (y / innerHeight) * 2)
+  ray.setFromCamera(pixel, cameras.camera)
+  const { origin, direction } = ray.ray
+  if (direction.y > -0.05) return null
+  const spot = { x: 0, z: 0, reach: 0 }
+  let height = physics.state.y
+  // A few rounds settle onto sloping ground.
+  for (let i = 0; i < 4; i++) {
+    const far = (height - origin.y) / direction.y
+    spot.x = origin.x + direction.x * far
+    spot.z = origin.z + direction.z * far
+    spot.reach = (PICK_PIXELS * far * 2 * Math.tan(THREE.MathUtils.degToRad(cameras.camera.fov / 2))) / innerHeight
+    height = tiles.heightAt(spot.x, spot.z, height)
+  }
+  return spot
+}
+
+const gestures = {
+  press(x: number, y: number) {
+    const spot = groundAt(x, y)
+    if (spot) planner.press(spot, spot.reach)
+  },
+  drag(x: number, y: number) {
+    const spot = groundAt(x, y)
+    if (spot) planner.drag(spot)
+  },
+  release: () => planner.release(),
+  cancel: () => planner.cancel(),
+  pan: (dx: number, dy: number) => cameras.cranePan(dx, dy, innerHeight),
+  orbit: (dx: number, dy: number) => cameras.craneOrbit(-dx * ORBIT_SPEED, dy * ORBIT_SPEED),
+  twist: (angle: number) => cameras.craneOrbit(angle, 0),
+  zoom: (factor: number) => cameras.craneZoom(factor),
+  remove: () => planner.removeSelected(),
+  close: () => planner.close(),
+}
+
+bus.on('plannerChanged', (view) => {
+  const planning = planner.open
+  if (planning !== !!pointer) {
+    input.suspend(planning)
+    pointer?.dispose()
+    pointer = planning ? new PlannerPointer(canvas, gestures) : null
+    if (!planning) cameras.lower()
+  }
+  // The preview street is empty, so nobody frozen in place blocks the ghost.
+  traffic.group.visible = pedestrians.group.visible = view.phase !== 'preview'
+  planOverlay.show(view, planner.path, planner.stroke)
+})
+
+/** The chip being dragged already has a pin on the ribbon. */
+let chipPlaced = false
+bus.on('plannerCommand', (command) => {
+  if (command.type === 'arm') planner.arm(command.kind)
+  else if (command.type === 'clear') planner.clear()
+  else if (command.type === 'remove') planner.removeSelected()
+  else if (command.type === 'preview') {
+    previewTime = rules.time
+    planner.togglePreview()
+  } else if (command.type === 'drive') planner.drive()
+  else if (command.type === 'dragChip' || command.type === 'dropChip') {
+    const spot = groundAt(command.x, command.y)
+    if (spot && chipPlaced) planner.drag(spot)
+    else if (spot) chipPlaced = planner.place(command.kind, spot, Math.max(6, spot.reach))
+    if (command.type === 'dropChip') {
+      if (chipPlaced) planner.release()
+      chipPlaced = false
+    }
+  }
+})
+
+/** One frame of planning: the world holds still, except for a ghost out on a preview. */
+function stepPlanner(dt: number): void {
+  pointer?.update(dt)
+  if (planner.phase !== 'preview') return
+  previewClock += dt
+  while (previewClock >= PHYSICS_DT) {
+    previewClock -= PHYSICS_DT
+    previewTime += PHYSICS_DT
+    if (ghost.active) ghost.step(previewTime, playerCar)
+  }
 }
 // Choosing a mode by hand ends auto-detection until the page is reloaded.
 const stopAutoDetect = autoDetectMode(applyMode)
@@ -295,8 +421,10 @@ function frame(now: number): void {
   // The map covers the view, so leave the last frame up and draw nothing.
   if (mapOpen) return
 
+  // Driving waits until the planner is closed and the camera is back down.
+  if (planner.open || !cameras.grounded) stepPlanner(dt)
   // Wait for the road under the car, both at startup and if loading falls behind.
-  if (tiles.ready(physics.state.x, physics.state.z)) {
+  else if (tiles.ready(physics.state.x, physics.state.z)) {
     input.update(dt)
     accumulator += dt
     while (accumulator >= PHYSICS_DT) {
@@ -304,6 +432,7 @@ function frame(now: number): void {
       physics.step(input.drive)
       if (collider.impact) bus.emit('bumped', collider.impact)
       rules.step(physics.state, PHYSICS_DT)
+      planner.step(physics.state, cameras.glancing, rules.time)
       updatePlayerCar()
       if (++bubbleSteps % 2 === 0) {
         traffic.step(BUBBLE_DT, rules.time, playerCar)
@@ -331,10 +460,11 @@ function frame(now: number): void {
   traffic.draw(rules.time)
   pedestrians.draw()
   drawGhost()
-  props.update(rules.time)
+  props.update(planner.phase === 'preview' ? previewTime : rules.time)
   followGround(dt)
   rig.update(shown, pose, physics.signalLit)
   cameras.update(shown, pose, rig, input.look, dt)
+  planOverlay.update(cameras.camera)
   horizon.update(cameras.camera)
   aimSun()
 

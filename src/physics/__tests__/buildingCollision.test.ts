@@ -50,7 +50,8 @@ describe('building collision', () => {
     const { car } = drive(0, 8)
     car.state.speed = 0
     car.toggleGear()
-    for (let t = 0; t < 4; t += PHYSICS_DT) car.step(GAS)
+    // In reverse the brake pedal backs the car up.
+    for (let t = 0; t < 4; t += PHYSICS_DT) car.step({ ...GAS, throttle: 0, brake: 1 })
     expect(car.state.z).toBeLessThan(20 - length / 2 - 2)
   })
 

@@ -16,6 +16,7 @@ const ACTION_KEYS: Record<string, Action> = {
   KeyH: 'toggleDebugHud',
   KeyM: 'toggleMap',
   KeyG: 'ghostDemo',
+  KeyP: 'togglePlanner',
 }
 
 /** Owns the single active input source; switching modes disposes of the previous one. */
@@ -30,6 +31,7 @@ export class InputManager {
   private source: InputSource | null = null
   private touchParent: HTMLElement
   private bus: EventBus
+  private suspended = false
 
   constructor(touchParent: HTMLElement, view: HTMLElement, bus: EventBus) {
     this.view = view
@@ -38,15 +40,30 @@ export class InputManager {
   }
 
   setMode(mode: ControlMode | null): void {
+    this.unmount()
+    this.mode = mode
+    if (mode && !this.suspended) this.mount(mode)
+  }
+
+  /** Takes the driving controls away while something else, such as the planner, has the screen. */
+  suspend(on: boolean): void {
+    if (on === this.suspended) return
+    this.suspended = on
+    if (on) this.unmount()
+    else if (this.mode) this.mount(this.mode)
+  }
+
+  private unmount(): void {
     this.source?.dispose()
     this.source = null
     this.lookControls?.dispose()
     this.lookControls = null
     clearLook(this.look)
+    Object.assign(this.drive, { steer: 0, throttle: 0, brake: 0 })
     window.removeEventListener('keydown', this.onActionKey)
-    this.mode = mode
-    if (!mode) return
+  }
 
+  private mount(mode: ControlMode): void {
     this.lookControls = new LookControls(this.view, mode === 'touch')
     window.addEventListener('keydown', this.onActionKey)
     if (mode === 'keyboard') this.source = new KeyboardInput()

@@ -1,6 +1,11 @@
 import type { EventBus, FeedbackSettings, ScoreTier } from '../events.ts'
 
-const SETTINGS_KEY = 'bend-sim.feedback'
+/** A new key, so a "voice on" saved while that was the default does not carry over. */
+const SETTINGS_KEY = 'bend-sim.feedback.v2'
+const OLD_SETTINGS_KEY = 'bend-sim.feedback'
+const VOICE_VOLUME = 0.45
+/** Names that devices give their better voices, best first. */
+const NATURAL_VOICES = [/natural|neural/i, /premium|enhanced/i, /google us english|samantha/i]
 const MASCOT_KEY = 'bend-sim.mascot'
 /** Older tips are dropped rather than read out long after the moment. */
 const MAX_WAITING = 2
@@ -25,7 +30,10 @@ export class InstructorFeedback {
 
   constructor(bus: EventBus) {
     this.bus = bus
-    this.settings = { sound: true, voice: true, ...load<Partial<FeedbackSettings>>(SETTINGS_KEY) }
+    const sound = load<Partial<FeedbackSettings>>(OLD_SETTINGS_KEY)?.sound ?? true
+    this.settings = { sound, voice: false, ...load<Partial<FeedbackSettings>>(SETTINGS_KEY) }
+    // Browsers fill the voice list in the background, so ask early.
+    if ('speechSynthesis' in window) speechSynthesis.getVoices()
     // Browsers keep audio off until the driver touches the page.
     window.addEventListener('pointerdown', this.unlock)
     window.addEventListener('keydown', this.unlock)
@@ -141,8 +149,9 @@ export class InstructorFeedback {
     if (this.waiting >= MAX_WAITING) this.hush()
     const line = new SpeechSynthesisUtterance(text)
     line.lang = 'en-US'
-    line.rate = 0.98
-    line.volume = 0.9
+    const voice = naturalVoice()
+    if (voice) line.voice = voice
+    line.volume = VOICE_VOLUME
     this.waiting++
     line.onend = line.onerror = () => {
       this.waiting = Math.max(0, this.waiting - 1)
@@ -154,6 +163,18 @@ export class InstructorFeedback {
     this.waiting = 0
     if ('speechSynthesis' in window) speechSynthesis.cancel()
   }
+}
+
+/** The most natural English voice on this device, or null to leave the choice to the browser. */
+function naturalVoice(): SpeechSynthesisVoice | null {
+  const english = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en'))
+  // American voices first among equals.
+  english.sort((a, b) => Number(b.lang === 'en-US') - Number(a.lang === 'en-US'))
+  for (const pattern of NATURAL_VOICES) {
+    const found = english.find((v) => pattern.test(v.name))
+    if (found) return found
+  }
+  return null
 }
 
 /** A few milliseconds of fading noise, reused for every click. */

@@ -72,7 +72,7 @@ export const NORDIC_CX90: VehicleConfig = {
   brakeCurve: 1.6,
   coastDecel: 0.45,
   aeroDrag: 0.62,
-  maxReverseSpeed: 9,
+  maxReverseSpeed: 5.4,
   pitchPerG: 4 * deg,
   rollPerG: 5.5 * deg,
   driverEye: [0.38, 1.52, 0.12],

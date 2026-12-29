@@ -96,10 +96,13 @@ export class ModeSelector {
     legend.className = 'mode-keys'
     legend.innerHTML = `
       <kbd>Q</kbd> / <kbd>E</kbd> turn signals<br>
+      Reverse: stop, lift off, then hold <kbd>S</kbd> (brake)<br>
+      Drive again: <kbd>W</kbd> (gas)<br>
       <kbd>F</kbd> Drive / Reverse (when stopped)<br>
       <kbd>R</kbd> rewind 5 seconds &nbsp; <kbd>M</kbd> map<br>
       <kbd>C</kbd> camera &nbsp; <kbd>H</kbd> debug panel<br>
       <kbd>G</kbd> watch the textbook demo<br>
+      <kbd>P</kbd> plan a route from above<br>
       <kbd>Z</kbd> / <kbd>X</kbd> look left / right<br>
       <kbd>B</kbd> look back (with Z or X: blind spot)<br>
       Drag to look around (touch: upper screen)<br>
@@ -113,6 +116,9 @@ export class ModeSelector {
       for (const [id, option] of this.options) option.setAttribute('aria-pressed', String(id === mode))
     })
     bus.on('mapChanged', () => this.setOpen(false))
+    bus.on('plannerChanged', ({ phase }) => {
+      if (phase === 'planning' && !this.panel.hidden) this.setOpen(false)
+    })
   }
 
   private setOpen(open: boolean): void {

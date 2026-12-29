@@ -105,6 +105,47 @@ kbd { padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; font: i
 /* Sits above the touch controls where there is no room between them. */
 @media (pointer: coarse) and (max-width: 720px) { .score-toast { bottom: 148px; } }
 
+/* Reverse indicator, low and to one side of the road ahead. */
+.gear-badge {
+  position: absolute; bottom: 190px; right: 14px;
+  width: 44px; height: 44px; display: grid; place-items: center;
+  background: var(--panel); border: 2px solid var(--amber); border-radius: 8px;
+  color: var(--amber); font-size: 24px; font-weight: 800;
+}
+#ui.planning .gear-badge { display: none; }
+
+/* Route planner */
+#ui.planning .hud-toolbar, #ui.planning .debug-hud { display: none; }
+.planner-top, .planner-bottom { position: absolute; left: 10px; right: 10px; display: flex; gap: 8px; }
+.planner-top { top: 10px; justify-content: center; align-items: flex-start; }
+.planner-bottom { bottom: 22px; flex-wrap: wrap; justify-content: center; }
+.planner-tip {
+  margin: 0; padding: 10px 14px; max-width: 560px;
+  background: var(--panel); border-radius: 8px; border-left: 4px solid #35e0ff;
+  font-size: 13px; line-height: 1.4;
+}
+.planner-tip[data-tier="gold"] { border-color: #ffcf4a; }
+.planner-tip[data-tier="green"] { border-color: #5fd38a; }
+.planner-tip[data-tier="yellow"] { border-color: #ff9f45; }
+.planner-tip[data-tier="red"] { border-color: #ff7468; }
+.planner-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+#ui .planner button:disabled { opacity: 0.45; cursor: default; }
+#ui .planner-chip { touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; }
+.planner-chip i { margin-right: 6px; font-style: normal; font-weight: 700; color: var(--amber); }
+.planner-chip[data-kind="fullStop"] i { color: #ff7468; }
+.planner-chip[data-kind="yield"] i { color: #f2f4f6; }
+.planner-chip[data-kind="mirrors"] i { color: #6fb1ff; }
+.planner-chip[aria-pressed="true"] { border-color: var(--amber); background: #3a3220; }
+#ui .planner-go { background: #ffcf4a; border-color: #ffcf4a; color: #14181c; font-weight: 700; }
+/* The ghost's lines sit above the planner's buttons. */
+#ui.planning .score-toast { bottom: 76px; }
+@media (max-width: 900px) { #ui.planning .score-toast { bottom: 118px; } }
+@media (pointer: coarse) and (max-width: 720px) {
+  .planner-chip { padding: 0 7px; font-size: 12px; }
+  .planner-chip i { margin-right: 4px; }
+  .planner-tip { padding: 8px 10px; font-size: 12px; }
+}
+
 /* Map */
 .map-overlay {
   position: fixed; inset: 0; z-index: 10;
