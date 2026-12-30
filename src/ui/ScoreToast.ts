@@ -26,6 +26,7 @@ export class ScoreToast {
   /** The learner's own plan is on the road or on screen. */
   private planning = false
   private showingPlan = false
+  private quiet = false
   private timer = 0
   private shownAt = 0
 
@@ -38,7 +39,16 @@ export class ScoreToast {
     this.root.hidden = true
     parent.append(this.root)
 
+    bus.on('examChanged', ({ phase, kind }) => {
+      // An exam keeps its verdicts for the end.
+      this.quiet = phase === 'driving' && kind === 'exam'
+      if (phase === 'driving' || phase === 'replay') return
+      clearTimeout(this.timer)
+      this.queue.length = 0
+      this.root.hidden = true
+    })
     bus.on('score', (score) => {
+      if (this.quiet) return
       const facts = [score.measured, score.citation, `Average ${Math.round(score.average)}%`]
       this.add({ tier: score.tier, badge: `${score.percent}%`, title: score.title, detail: facts.filter(Boolean).join(' · '), tip: score.message })
     })
@@ -63,7 +73,7 @@ export class ScoreToast {
       this.after(SHOW_MS)
     })
     bus.on('coach', (line) => {
-      const detail = this.planning ? 'Your plan' : 'Textbook demo'
+      const detail = this.planning ? 'Your plan' : 'Your instructor'
       // A grade on screen keeps its turn, and the line follows it.
       if (!this.root.hidden && this.root.dataset.tier !== 'note') {
         this.queue = this.queue.filter((card) => card.tier !== 'note')
@@ -74,6 +84,7 @@ export class ScoreToast {
       this.after(SHOW_MS)
     })
     bus.on('scoresRewound', ({ removed, count, average }) => {
+      if (this.quiet) return
       this.queue.length = 0
       this.show('rewound', '⟲', removed === 1 ? 'Score taken back' : `${removed} scores taken back`,
         count ? `Average ${Math.round(average)}%` : 'Try it again')

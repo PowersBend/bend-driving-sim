@@ -121,7 +121,7 @@ export class PlanGrader {
 
   private due(pin: PlanPin, front: number, car: DriverSample, time: number): boolean {
     const past = front - pin.s
-    if (pin.kind === 'mirrors') return past > LOOK_AFTER || (past > 0 && Math.abs(this.state.glanceAt - pin.s) < LOOK_BEFORE)
+    if (pin.kind === 'mirrors' || pin.kind === 'bikeLane') return past > LOOK_AFTER || (past > 0 && Math.abs(this.state.glanceAt - pin.s) < LOOK_BEFORE)
     if (pin.kind === 'fullStop' || pin.kind === 'yield') {
       // Judged on the light that shows as the car leaves the line.
       if (past > 1.5 && past < 4 && Math.abs(car.speed) > STOPPED && this.lightIsGreen(pin, time)) return true
@@ -145,9 +145,10 @@ export class PlanGrader {
   private grade(pin: PlanPin, time: number): void {
     const s = this.state
     this.done.add(pin)
-    if (pin.kind === 'mirrors') {
-      if (Math.abs(s.glanceAt - pin.s) < LOOK_BEFORE) this.score(pin, 'gold', 'Checked your mirrors', 'Right where you planned')
-      else this.score(pin, 'red', 'Missed a mirror check', 'Look left or right with Z and X, or drag the view')
+    if (pin.kind === 'mirrors' || pin.kind === 'bikeLane') {
+      const what = pin.kind === 'mirrors' ? 'mirror' : 'bike lane'
+      if (Math.abs(s.glanceAt - pin.s) < LOOK_BEFORE) this.score(pin, 'gold', `Made your ${what} check`, 'Right where you planned')
+      else this.score(pin, 'red', `Missed a ${what} check`, 'Look left or right with Z and X, or drag the view')
     } else if (pin.kind === 'fullStop') {
       const off = Math.abs(s.stopAt - pin.s)
       if (off <= 3) this.score(pin, 'gold', 'Full stop, as planned', 'Right where you planned')

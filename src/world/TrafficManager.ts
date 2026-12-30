@@ -4,8 +4,8 @@
  */
 import * as THREE from 'three'
 import type { TrafficDensity } from '../events.ts'
-import { RoadNetwork, Route, lanesOf, lengthOf, wrap, type Choice, type ControlRef, type Leg, type Mark } from './laneGraph.ts'
-import type { NavApproach, TileNav } from './navTypes.ts'
+import { follow, projectOn, RoadNetwork, Route, routeAlong, lanesOf, lengthOf, upstream, wrap, type Choice, type Go, type ControlRef, type Leg, type Mark } from './laneGraph.ts'
+import type { NavApproach, NavControl, TileNav } from './navTypes.ts'
 import { leftLight, throughLight } from './signalPhases.ts'
 import { bodyGeometry, KINDS, wheelGeometry, type TrafficKind } from './trafficModels.ts'
 
@@ -39,6 +39,27 @@ export interface Vehicle extends Obstacle {
   signal: 'off' | 'left' | 'right'
   braking: boolean
   spin: number
+  /** The all-way stop this vehicle is waiting at, or ''. */
+  waitingAt: string
+  /** Names a vehicle placed for a lesson. */
+  tag: string
+}
+
+/** A vehicle placed on purpose, so a lesson looks the same every time. */
+export interface StagedVehicle {
+  tag: string
+  kind: TrafficKind
+  /** The approach it comes in on, by id. */
+  approach: string
+  /** Meters from its front bumper to that stop line, along the road. */
+  back: number
+  /** From the left. Cyclists ride beside the right lane. */
+  lane?: number
+  go: readonly Go[]
+  /** Seconds after traffic starts that it appears. */
+  at?: number
+  /** m/s; the usual speed for the road if left out. */
+  speed?: number
 }
 
 const COUNTS: Record<TrafficDensity, { cars: number; bikes: number }> = {
@@ -64,6 +85,12 @@ const SNAPSHOTS = 55
 const SAVED = 7
 /** Seconds ahead that a driver counts as arriving. */
 const ARRIVAL: Record<Movement, number> = { cross: 3.5, enterRoundabout: 2.6, turnLeft: 4.2, turnOnRed: 3.5 }
+
+/** Drivers at an all-way stop wave past someone who sits there this long. */
+const PATIENCE = 9
+const LESSON_PATIENCE = 25
+/** Seconds ahead that a cyclist coming up beside a right turn counts. */
+const RIDER_AHEAD = 3.2
 
 interface Snapshot {
   time: number
@@ -95,6 +122,12 @@ export class TrafficManager {
   private nextId = 1
   /** All-way stops let one vehicle through at a time. */
   private holding = new Map<string, number>()
+  private controls = new Map<string, NavControl>()
+  private allWay: { approach: NavApproach; control: NavControl }[] = []
+  /** Where the player stopped at an all-way stop, and for how long ago. */
+  private playerAt: { approach: string; control: NavControl; since: number } | null = null
+  /** The script for a lesson. While there is one, nobody else appears. */
+  private script: { list: StagedVehicle[]; start: number; until: number; out: boolean[] } | null = null
   /** Obstacle points as x, z, half width, owner, heading. */
   private points: number[] = []
   private near: number[] = []
@@ -149,12 +182,58 @@ export class TrafficManager {
     const legs = [...this.network.legs()]
     this.spawnable = legs.filter((leg) => !leg.link.roundabout && lengthOf(lanesOf(leg)[0].points) > 25)
     this.bikeways = this.spawnable.filter(hasBikeLane)
+    this.controls.clear()
+    for (const leg of legs) {
+      const ref = this.network.control(leg)
+      if (ref) this.controls.set(ref.approach.id, ref.control)
+    }
+    this.allWay = [...new Set(this.controls.values())].filter((c) => c.allWay)
+      .flatMap((control) => control.approaches.map((approach) => ({ approach, control })))
+  }
+
+  /** Clears the streets and puts exactly these vehicles on them. `time` is when traffic starts, and ordinary traffic joins in after `until`. */
+  stage(list: StagedVehicle[], time: number, until = Infinity): void {
+    this.reset()
+    this.time = time
+    this.script = { list, start: time, until, out: list.map(() => false) }
+    this.releaseStaged()
+  }
+
+  /** Back to ordinary traffic. */
+  unstage(): void {
+    if (!this.script) return
+    this.script = null
+    this.reset()
+  }
+
+  private releaseStaged(): void {
+    const { script } = this
+    if (!script) return
+    script.list.forEach((entry, i) => {
+      if (script.out[i] || this.time < script.start + (entry.at ?? 0)) return
+      script.out[i] = true
+      const leg = [...this.network.legs()].find((l) => this.network.control(l)?.approach.id === entry.approach)
+      if (!leg) return
+      const spec = KINDS[entry.kind]
+      const center = this.network.control(leg)!.approach.stopLine.center
+      const line = projectOn(lanesOf(leg)[0].points, center[0], center[2]).s
+      const total = lengthOf(lanesOf(leg)[0].points)
+      const back = entry.back + spec.length / 2
+      const legs = upstream(this.network, leg, back + total - line + 5)
+      const run = legs.reduce((sum, l) => sum + lengthOf(lanesOf(l)[0].points), 0)
+      const from = Math.max(0, run - (total - line) - back)
+      const lane = Math.min(entry.lane ?? 9, lanesOf(legs[0]).length - 1)
+      const route = routeAlong(this.network, legs, lane, from, follow(this.network, entry.go), entry.kind === 'cyclist')
+      route.extend(60)
+      this.add(entry.kind, route, entry.speed ?? (entry.kind === 'cyclist' ? 5 : leg.link.speedMph * 0.4), spec.colors[i % spec.colors.length], entry.tag)
+    })
   }
 
   /** Forgets everyone, for when the player is put somewhere new. */
   reset(): void {
     this.vehicles.length = 0
     this.holding.clear()
+    this.playerAt = null
     this.snapshots.length = 0
     this.snapshotAt = 0
     this.filled = false
@@ -167,8 +246,14 @@ export class TrafficManager {
     this.spawnClock += dt
     if (!this.filled || this.spawnClock >= SPAWN_EVERY) {
       this.spawnClock = 0
-      this.populate()
+      if (this.script && time > this.script.until) {
+        this.script = null
+        this.filled = true
+      }
+      if (!this.script) this.populate()
     }
+    this.releaseStaged()
+    this.watchPlayer(dt)
     this.gatherPoints()
     for (const v of this.vehicles) this.drive(v, dt)
     this.despawn()
@@ -181,7 +266,73 @@ export class TrafficManager {
 
   /** Would a driver on this approach cut someone off by going now? The player asking is never counted. */
   conflict(approach: NavApproach, movement: Movement): boolean {
-    return this.vehicles.some((v) => this.cuts(v, v.route.onRing(v.s), approach, movement))
+    if (movement === 'cross' && this.outOfTurn(approach)) return true
+    const control = this.controls.get(approach.id)
+    // At an all-way stop, a car still coming up to its own sign has to stop.
+    const willStop = (v: Vehicle) => !!control?.allWay && v.route.marks.some((m) => m.kind === 'control' && m.ref.control.id === control.id && m.s > v.cleared)
+    return this.vehicles.some((v) => !willStop(v)
+      // One just setting off on its turn counts, however slowly it is moving.
+      && this.cuts(v, v.route.onRing(v.s), approach, movement, !!control?.allWay && this.holding.get(control.id) === v.id))
+  }
+
+  /** Seconds until the next vehicle with the right of way arrives, or Infinity. For explaining gaps. */
+  gap(approach: NavApproach, movement: Movement): number {
+    let soonest = Infinity
+    for (const v of this.vehicles) {
+      const [sx, , sz] = approach.stopLine.center
+      const past = movement === 'enterRoundabout' ? 5 : 9
+      const dx = sx + Math.sin(approach.heading) * past - v.x
+      const dz = sz + Math.cos(approach.heading) * past - v.z
+      if (v.speed < 1) continue
+      const turn = Math.abs(wrap(v.heading - approach.heading))
+      const toward = dx * Math.sin(v.heading) + dz * Math.cos(v.heading)
+      const lateral = Math.abs(dx * Math.cos(v.heading) - dz * Math.sin(v.heading))
+      if (movement === 'enterRoundabout' ? !v.route.onRing(v.s) || Math.hypot(dx, dz) > 45
+        : movement === 'turnLeft' ? turn < Math.PI * 0.75 : turn < Math.PI / 4 || turn > Math.PI * 0.75) continue
+      if (toward > -2 && (movement === 'enterRoundabout' || lateral < 12)) soonest = Math.min(soonest, Math.max(0, toward) / v.speed)
+    }
+    return soonest
+  }
+
+  /** Is a cyclist beside or coming up on the right of a car, so that turning right would cut them off? */
+  riderBeside(car: { x: number; z: number; heading: number }): boolean {
+    const sin = Math.sin(car.heading)
+    const cos = Math.cos(car.heading)
+    return this.vehicles.some((v) => {
+      if (v.kind !== 'cyclist' || v.speed < 0.5 || Math.cos(v.heading - car.heading) < 0.8) return false
+      const dx = v.x - car.x
+      const dz = v.z - car.z
+      const ahead = dx * sin + dz * cos
+      const right = -dx * cos + dz * sin
+      return right > 0.6 && right < 6.5 && ahead < 7 && ahead > -(4 + v.speed * RIDER_AHEAD)
+    })
+  }
+
+  /** At an all-way stop, going before someone who stopped first. */
+  private outOfTurn(approach: NavApproach): boolean {
+    const control = this.controls.get(approach.id)
+    if (!control?.allWay) return false
+    const mine = this.playerAt?.approach === approach.id ? this.playerAt.since : 0
+    return this.vehicles.some((v) => v.waitingAt === control.id && v.stopped > mine + 0.5)
+  }
+
+  private watchPlayer(dt: number): void {
+    const { player } = this
+    if (this.playerAt) {
+      this.playerAt.since += dt
+      const [x, , z] = this.playerAt.control.position
+      if (Math.hypot(player.x - x, player.z - z) > 30) this.playerAt = null
+      return
+    }
+    if (Math.abs(player.speed) > 0.15) return
+    for (const { approach, control } of this.allWay) {
+      const [x, , z] = approach.stopLine.center
+      const front = player.length / 2
+      const gap = (x - player.x) * Math.sin(approach.heading) + (z - player.z) * Math.cos(approach.heading) - front
+      if (gap < -2 || gap > 6 || Math.hypot(x - player.x, z - player.z) > 11 || Math.cos(player.heading - approach.heading) < 0.8) continue
+      this.playerAt = { approach: approach.id, control, since: 0 }
+      return
+    }
   }
 
   /** The newest saved moment at or before `time`, so traffic can go back with the player. */
@@ -192,6 +343,11 @@ export class TrafficManager {
     }
     if (!found) return
     this.vehicles = found.list.slice(0, found.count)
+    this.playerAt = null
+    if (this.script) {
+      const { list, start } = this.script
+      this.script.out = list.map((entry) => start + (entry.at ?? 0) <= found.time)
+    }
     this.vehicles.forEach((v, i) => {
       const at = i * SAVED
       const data = found.data
@@ -266,14 +422,17 @@ export class TrafficManager {
     const far = Math.hypot(sample.x - this.player.x, sample.z - this.player.z)
     if (far < gap || far > BUBBLE) return false
     if (this.vehicles.some((v) => Math.hypot(v.x - sample.x, v.z - sample.z) < 16)) return false
-    const v: Vehicle = {
-      id: this.nextId++, kind, color: spec.colors[Math.floor(this.random() * spec.colors.length)], route,
-      length: spec.length, width: spec.width, x: sample.x, y: sample.y, z: sample.z, heading: sample.heading,
-      s: 0, speed: cyclist ? 4 : leg.link.speedMph * 0.3,
-      cleared: 0, stopped: 0, stuck: 0, pushing: 0, signal: 'off', braking: false, spin: 0,
-    }
-    this.vehicles.push(v)
+    this.add(kind, route, cyclist ? 4 : leg.link.speedMph * 0.3, spec.colors[Math.floor(this.random() * spec.colors.length)])
     return true
+  }
+
+  private add(kind: TrafficKind, route: Route, speed: number, color: number, tag = ''): void {
+    const { length, width } = KINDS[kind]
+    route.sample(0, sample)
+    this.vehicles.push({
+      id: this.nextId++, kind, color, route, length, width, x: sample.x, y: sample.y, z: sample.z, heading: sample.heading,
+      s: 0, speed, cleared: 0, stopped: 0, stuck: 0, pushing: 0, signal: 'off', braking: false, spin: 0, waitingAt: '', tag,
+    })
   }
 
   private pickKind(): TrafficKind {
@@ -438,6 +597,7 @@ export class TrafficManager {
     const pass = () => {
       v.cleared = mark.s
       v.stopped = 0
+      v.waitingAt = ''
       return null
     }
     if (ahead < -1) return pass()
@@ -460,14 +620,29 @@ export class TrafficManager {
 
     // Stop sign: a full stop, then wait for a turn.
     if (v.speed < 0.15 && ahead < 1.6) v.stopped += dt
+    v.waitingAt = control.allWay && v.stopped ? control.id : ''
     if (v.stopped < STOP_HOLD) return stop
-    if (this.yields(v, approach, 'cross')) return stop
     if (control.allWay) {
+      if (!this.isTurn(v, control)) return stop
       const holder = this.holding.get(control.id)
       if (holder !== undefined && holder !== v.id && this.stillIn(holder, control.position)) return stop
       this.holding.set(control.id, v.id)
-    }
+    } else if (this.yields(v, approach, 'cross')) return stop
     return pass()
+  }
+
+  /** First to stop goes first, and nobody enters while the player is in the middle. */
+  private isTurn(v: Vehicle, control: NavControl): boolean {
+    if (this.vehicles.some((o) => o !== v && o.waitingAt === control.id && (o.stopped > v.stopped || (o.stopped === v.stopped && o.id < v.id)))) return false
+    const [x, , z] = control.position
+    const p = this.player
+    const away = Math.hypot(p.x - x, p.z - z)
+    if (Math.abs(p.speed) > 0.5 && away < 14 && (x - p.x) * Math.sin(p.heading) + (z - p.z) * Math.cos(p.heading) > -7) return false
+    const at = this.playerAt
+    if (at?.control.id !== control.id || at.since < v.stopped) return true
+    // Setting off counts as taking the turn. A learner in a lesson gets longer to think.
+    const crossing = (x - p.x) * Math.sin(p.heading) + (z - p.z) * Math.cos(p.heading) > -7
+    return p.speed > 0.1 ? !crossing : at.since > (this.script ? LESSON_PATIENCE : PATIENCE)
   }
 
   private stillIn(id: number, [x, , z]: readonly number[]): boolean {
@@ -480,8 +655,8 @@ export class TrafficManager {
       || this.cuts(this.player, false, approach, movement)
   }
 
-  private cuts(o: Obstacle, onRing: boolean, approach: NavApproach, movement: Movement): boolean {
-    const speed = Math.abs(o.speed)
+  private cuts(o: Obstacle, onRing: boolean, approach: NavApproach, movement: Movement, going = false): boolean {
+    const speed = going ? Math.max(3, o.speed) : Math.abs(o.speed)
     const [sx, , sz] = approach.stopLine.center
     const sin = Math.sin(approach.heading)
     const cos = Math.cos(approach.heading)
@@ -506,7 +681,7 @@ export class TrafficManager {
     if (movement === 'turnLeft' ? turn < Math.PI * 0.75 : turn < Math.PI / 4 || turn > Math.PI * 0.75) return false
     const toward = dx * Math.sin(o.heading) + dz * Math.cos(o.heading)
     const lateral = Math.abs(dx * Math.cos(o.heading) - dz * Math.sin(o.heading))
-    if (away < 9 && toward > -4) return true
+    if ((going || away < 9) && toward > -4) return true
     return toward > 0 && lateral < 12 && toward / speed < ARRIVAL[movement]
   }
 

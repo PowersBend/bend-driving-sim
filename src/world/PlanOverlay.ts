@@ -22,7 +22,7 @@ const POST_HEIGHT = 1.25
 const POST_SIZE = 0.85
 
 const COLORS: Record<PinKind, string> = {
-  signalLeft: '#ffb02e', signalRight: '#ffb02e', fullStop: '#e5342b', yield: '#f4f6f8', mirrors: '#2f7de0',
+  signalLeft: '#ffb02e', signalRight: '#ffb02e', fullStop: '#e5342b', yield: '#f4f6f8', mirrors: '#2f7de0', bikeLane: '#35c46a',
 }
 const TIERS: Record<string, string> = { gold: '#ffcf4a', green: '#5fd38a', yellow: '#ff9f45', red: '#ff7468' }
 
@@ -77,7 +77,7 @@ export class PlanOverlay {
 
     const driving = view.phase === 'driving'
     // Quieter on the road, so it guides without distracting, and dimmer in a preview, so the ghost stands out.
-    this.paint.opacity = driving ? 0.38 : view.phase === 'preview' ? 0.45 : 0.95
+    this.paint.opacity = driving ? 0.38 : view.phase === 'preview' || view.phase === 'running' ? 0.45 : 0.95
     const live = new Set(view.pins.map((p) => p.id))
     for (const [id, marker] of this.markers) if (!live.has(id)) this.drop(id, marker)
     for (const pin of view.pins) this.pin(pin, view, driving)
@@ -129,7 +129,7 @@ export class PlanOverlay {
     }
     const { icon, label } = marker
     // While planning the ring shows the grade; in the preview it glows once the ghost gets there.
-    const ring = view.phase === 'preview' ? (pin.lit ? 'lit' : 'waiting') : pin.tier ?? 'none'
+    const ring = view.phase === 'preview' || view.phase === 'running' ? (pin.lit ? 'lit' : 'waiting') : pin.tier ?? 'none'
     icon.material = this.icon(ring, pin.kind, driving)
     const side = driving ? POST_SIDE : 0
     const x = pin.x - Math.cos(pin.heading) * side
@@ -285,6 +285,22 @@ function iconPicture(ring: string, kind: PinKind): THREE.CanvasTexture {
       g.lineWidth = 8
       g.lineJoin = 'round'
       g.strokeStyle = '#e5342b'
+      g.stroke()
+    } else if (kind === 'bikeLane') {
+      g.lineWidth = 6
+      g.strokeStyle = COLORS[kind]
+      for (const x of [44, 84]) {
+        g.beginPath()
+        g.arc(x, 74, 14, 0, 2 * Math.PI)
+        g.stroke()
+      }
+      g.beginPath()
+      for (const [x, y] of [[44, 74], [56, 52], [76, 52], [62, 74], [44, 74]]) g.lineTo(x, y)
+      g.moveTo(62, 74)
+      g.lineTo(54, 46)
+      g.moveTo(84, 74)
+      g.lineTo(73, 44)
+      g.lineTo(82, 42)
       g.stroke()
     } else {
       // A door mirror.

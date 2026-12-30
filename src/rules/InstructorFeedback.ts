@@ -42,9 +42,29 @@ export class InstructorFeedback {
       if (signalLit !== this.lit) this.relay(signalLit)
       this.lit = signalLit
     })
+    // An exam gives nothing away until the end.
+    let quiet = false
+    bus.on('examChanged', ({ phase, kind }) => {
+      if (phase === 'off' || phase === 'report') this.hush()
+      quiet = phase === 'driving' && kind === 'exam'
+    })
+    bus.on('guide', (line) => this.say(line))
+    bus.on('reportReady', ({ tier }) => {
+      if (tier) this.chime(tier)
+    })
+    let course = ''
+    bus.on('courseChanged', ({ phase, card }) => {
+      if (phase === 'card' && card && course !== 'card') {
+        this.chime(card.passed ? 'gold' : 'yellow')
+        this.say(`${card.title} ${card.timing}`)
+      }
+      course = phase
+    })
     bus.on('score', ({ tier, message }) => {
-      this.chime(tier)
-      this.say(message)
+      if (!quiet) {
+        this.chime(tier)
+        this.say(message)
+      }
       if (tier === 'gold' && !load(MASCOT_KEY)) {
         save(MASCOT_KEY, true)
         bus.emit('mascotUnlocked', undefined)

@@ -102,7 +102,7 @@ export class ModeSelector {
       <kbd>R</kbd> rewind 5 seconds &nbsp; <kbd>M</kbd> map<br>
       <kbd>C</kbd> camera &nbsp; <kbd>H</kbd> debug panel<br>
       <kbd>G</kbd> watch the textbook demo<br>
-      <kbd>P</kbd> plan a route from above<br>
+      <kbd>P</kbd> intersection tutorials<br>
       <kbd>Z</kbd> / <kbd>X</kbd> look left / right<br>
       <kbd>B</kbd> look back (with Z or X: blind spot)<br>
       Drag to look around (touch: upper screen)<br>

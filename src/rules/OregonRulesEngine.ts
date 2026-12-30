@@ -20,6 +20,8 @@ export interface DriverSample {
 export interface TrafficQuery {
   /** Would entering now cut off someone with the right of way? */
   conflict(approach: NavApproach, movement: 'cross' | 'enterRoundabout' | 'turnLeft' | 'turnOnRed'): boolean
+  /** Is a cyclist in the bike lane where a right turn would cut them off? */
+  riderBeside?(car: DriverSample): boolean
 }
 
 /** Who is in a roadway right now. Smart Bubble pedestrians provide it. */
@@ -57,6 +59,9 @@ const ADJACENT_REACH = 4.95
 /** Turning at a pedestrian signal, within six feet of the lane turned into (ORS 811.028(1)(b)(E)). */
 const SIGNAL_TURN_REACH = 1.65 + 6 * FEET
 const WALK_WATCH = 25
+const LANE_SETTLES = 12
+/** Letting a cyclist by this close to the turn counts as yielding for it. */
+const RIDER_NEAR = 30
 /** A car this far onto the crosswalk has gone through it rather than stopped at it. */
 const WALK_DEPTH = 1.2
 /** Braking harder than this is not asked of anyone, so someone stepping out that late is not graded. */
@@ -82,6 +87,8 @@ const freshState = () => ({
   bestHoldBehind: 0,
   slowest: Infinity,
   entered: false,
+  /** Waited behind the line for oncoming traffic before turning left. */
+  waitedLeft: false,
   through: 'green' as Light,
   left: 'green' as LeftLight,
 
@@ -98,6 +105,8 @@ const freshState = () => ({
   turnRoom: Infinity,
   turnConflict: false,
   yielded: false,
+  /** Where the car last slowed to let a cyclist go by on the right. */
+  riderOdo: -Infinity,
 
   ring: null as Ring | null,
   ringStage: 'entering' as 'entering' | 'inside' | 'leaving',
@@ -114,6 +123,7 @@ const freshState = () => ({
   walkDone: '',
 
   linkId: '',
+  linkOdo: 0,
   laneId: '',
   laneOdo: 0,
   laneSignal: 'off' as SignalState,
@@ -155,6 +165,19 @@ export class OregonRulesEngine {
     this.focusAt = -Infinity
   }
 
+  /** Moves the signal clock forward, for a scene that needs a certain light. */
+  skipTo(time: number): void {
+    this.state.time = Math.max(this.state.time, time)
+    this.history.clear()
+  }
+
+  /** Starts over with no scores and the clock at `time`, for a lesson. */
+  restart(time: number): void {
+    this.log.length = 0
+    this.state.time = time
+    this.reset()
+  }
+
   /** Call when the car is placed somewhere new. Scores are kept. */
   reset(): void {
     this.state = { ...freshState(), time: this.state.time }
@@ -189,6 +212,7 @@ export class OregonRulesEngine {
     }
     const x = car.x + Math.sin(car.heading) * this.toFront
     const z = car.z + Math.cos(car.heading) * this.toFront
+    if (s.signal === 'right' && Math.abs(car.speed) < 1.5 && this.traffic?.riderBeside?.(car)) s.riderOdo = s.odometer
     this.trackLine(car, x, z, dt)
     this.trackWalk(car, x, z, dt)
     if (car.speed > 0 && s.frontX === s.frontX) this.trackEntries(car, x, z)
@@ -217,7 +241,7 @@ export class OregonRulesEngine {
       if (!s.line) return
       s.hold = s.bestHold = s.bestHoldBehind = 0
       s.slowest = Infinity
-      s.entered = false
+      s.entered = s.waitedLeft = false
     }
 
     const line = s.line
@@ -234,6 +258,9 @@ export class OregonRulesEngine {
     s.hold = stopped && mustStop ? s.hold + dt : 0
     s.bestHold = Math.max(s.bestHold, s.hold)
     if (gap >= 0) s.bestHoldBehind = Math.max(s.bestHoldBehind, s.hold)
+
+    if (plan && speed < 2 && gap < 6 && s.signal === 'left' && leftLight(plan, index, s.time) === 'flashing_yellow'
+      && this.traffic?.conflict(line.approach, 'turnLeft')) s.waitedLeft = true
 
     // The light that counts is the one showing when the car crosses, or sets off again from just past the line.
     if (stopped || gap >= 0) s.entered = false
@@ -277,6 +304,7 @@ export class OregonRulesEngine {
       this.startJunction(null, line.heading)
     }
     s.light = line
+    s.yielded ||= s.waitedLeft
   }
 
   private scoreLight(line: ApproachLine, side: SignalState, exitOneWay: boolean | null): void {
@@ -450,6 +478,8 @@ export class OregonRulesEngine {
       s.turnSignalStopped = s.signalStopped
       s.turnRoom = (s.junctionOdo - s.lastTurnOdo) / FEET
       if (s.zone && !s.zone.zone.complete) s.turnRoom = Math.min(s.turnRoom, s.zone.zone.length / FEET)
+      // A bend in the road is not a turn across the bike lane.
+      if (s.turn === 'right' && (s.light || s.signal === 'right')) this.scoreRider(car)
       s.turnConflict = s.turn === 'left' && !!s.light && !!this.traffic?.conflict(s.light.approach, 'turnLeft')
     } else if (amount < TURN_UNDONE) s.turn = 'off'
 
@@ -458,6 +488,16 @@ export class OregonRulesEngine {
     const side = amount > SLIGHT_TURN ? s.turn : 'off'
     const exit = done && s.light && side === 'left' ? this.road.linkUnder(car.x, car.z, car.heading) : null
     this.finishJunction(side, done, exit && exit.oneway)
+  }
+
+  private scoreRider(car: DriverSample): void {
+    const s = this.state
+    if (this.traffic?.riderBeside?.(car)) {
+      this.score('bikeLane', 'red', 'Cut off a cyclist', 'Tip: Before a right turn, check your mirror and over your right shoulder, and let riders in the bike lane go first.')
+    } else if (s.odometer - s.riderOdo < RIDER_NEAR) {
+      this.score('bikeLane', 'gold', 'Let the cyclist go first', 'You waited for the rider in the bike lane before turning. Oregon Gold!')
+    }
+    s.riderOdo = -Infinity
   }
 
   private finishJunction(side: SignalState, turned: boolean, exitOneWay: boolean | null): void {
@@ -534,7 +574,9 @@ export class OregonRulesEngine {
     const lane = this.road.laneUnder(link, car.x, car.z, car.heading)
     if (!lane) return
     const offset = this.road.laneOffset
-    if (link.id !== s.linkId || lane.id === s.laneId) {
+    if (link.id !== s.linkId) s.linkOdo = s.odometer
+    // Where a road widens, it takes a few meters to tell which lane the car is in.
+    if (s.odometer - s.linkOdo < LANE_SETTLES || lane.id === s.laneId) {
       const drifting = link.id === s.linkId && this.road.laneAngle > LANE_CROSSING && s.odometer - s.laneOdo < LANE_CHANGE_LENGTH
       s.linkId = link.id
       s.laneId = lane.id
@@ -566,6 +608,7 @@ export class OregonRulesEngine {
       citation: RULES[rule].citation,
       average: this.average(),
       count: this.log.length,
+      x: this.state.frontX, z: this.state.frontZ,
     })
   }
 

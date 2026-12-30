@@ -48,6 +48,7 @@ const CLASSES: Record<string, RoadClass> = {
 }
 
 let cached: Promise<CityMapData> | null = null
+let cachedNav: Promise<TileNav[]> | null = null
 
 /** Loads the whole baked road network once. A failed load can be retried. */
 export function loadCityMap(): Promise<CityMapData> {
@@ -58,10 +59,19 @@ export function loadCityMap(): Promise<CityMapData> {
   return cached
 }
 
+/** Loads every tile's road data once. A failed load can be retried. */
+export function loadAllNav(): Promise<TileNav[]> {
+  cachedNav ??= fetchJson<TileManifest>('manifest.json')
+    .then(({ tiles }) => Promise.all(tiles.map(([tx, tz]) => fetchJson<TileNav>(`tile_${tx}_${tz}_nav.json`))))
+    .catch((error: unknown) => {
+      cachedNav = null
+      throw error
+    })
+  return cachedNav
+}
+
 async function build(): Promise<CityMapData> {
-  const manifest = await fetchJson<TileManifest>('manifest.json')
-  const tiles = await Promise.all(
-    manifest.tiles.map(([tx, tz]) => fetchJson<TileNav>(`tile_${tx}_${tz}_nav.json`)))
+  const tiles = await loadAllNav()
   // A link appears in every tile it touches.
   const links = new Map<string, NavLink>()
   for (const tile of tiles) for (const link of tile.links) links.set(link.id, link)

@@ -30,6 +30,16 @@ export interface Pedestrian {
   z: number
   heading: number
   stride: number
+  tag?: string
+}
+
+/** Someone placed on purpose for a lesson. */
+export interface StagedWalker {
+  tag: string
+  walk: string
+  from: 1 | -1
+  /** Seconds after traffic starts that they look to step off. */
+  after: number
 }
 
 const SPEED = 1.35
@@ -65,6 +75,7 @@ export class PedestrianManager {
   private roadway: Pedestrian[] = []
   /** Crosswalks at street intersections, the only places anyone crosses. */
   private walks: NavCrosswalk[] = []
+  private allWalks = new Map<string, NavCrosswalk>()
   private links: NavLink[] = []
   private sidewalks = new Sidewalks([])
   private signals: Signal[] = []
@@ -79,6 +90,8 @@ export class PedestrianManager {
   private snapshots: { time: number; count: number; list: Pedestrian[]; data: Float64Array }[] = []
   private snapshotAt = 0
   private snapshotClock = 0
+  private staged = false
+  private stagedUntil = Infinity
   private random: () => number
   private torso: THREE.InstancedMesh
   private head: THREE.InstancedMesh
@@ -118,6 +131,7 @@ export class PedestrianManager {
       }
     }
     const all = [...links.values()]
+    this.allWalks = new Map(walks.map((walk) => [walk.id, walk]))
     this.walks = walks.filter((walk) => isAtIntersection(walk, links, all))
     this.sidewalks = new Sidewalks(all)
     this.links = all.filter((l) => l.highway !== 'service' && l.highway !== 'trunk' && !l.roundabout && !l.bridge)
@@ -129,6 +143,26 @@ export class PedestrianManager {
     this.quiet.clear()
     this.snapshots.length = 0
     this.snapshotAt = 0
+  }
+
+  /** Only these people cross until `unstage`, or until the clock reaches `until`. Others keep to the sidewalks. */
+  stage(list: readonly StagedWalker[], until = Infinity): void {
+    this.reset()
+    this.staged = true
+    this.stagedUntil = until
+    for (const { tag, walk: id, from, after } of list) {
+      const walk = this.walks.find((w) => w.id === id) ?? this.allWalks.get(id)
+      if (!walk) continue
+      const p = this.cross(walk, from)
+      p.waiting = after
+      p.tag = tag
+    }
+  }
+
+  unstage(): void {
+    if (!this.staged) return
+    this.staged = false
+    this.reset()
   }
 
   /** True while someone is in this crosswalk's roadway. */
@@ -161,6 +195,7 @@ export class PedestrianManager {
     this.clock += dt
     if (this.clock >= 0.5) {
       this.clock = 0
+      if (time > this.stagedUntil) this.staged = false
       this.populate()
     }
     for (const p of this.people) {
@@ -224,7 +259,7 @@ export class PedestrianManager {
     let crossers = this.people.filter((p) => p.walk).length
     const walkers = this.people.length - crossers
     for (const walk of this.walks) {
-      if (crossers >= MAX_CROSSERS) break
+      if (this.staged || crossers >= MAX_CROSSERS) break
       const dx = walk.position[0] - x
       const dz = walk.position[2] - z
       const away = Math.hypot(dx, dz)
@@ -243,6 +278,10 @@ export class PedestrianManager {
     }
     for (let i = walkers, tries = 0; i < WALKERS && tries < 40 && this.links.length; tries++) {
       const link = this.links[Math.floor(this.random() * this.links.length)]
+      // Working out a sidewalk takes a while the first time, so leave out streets that are too far away.
+      const line = link.centerline
+      const mid = line[line.length >> 1]
+      if (Math.hypot(mid[0] - x, mid[2] - z) > NEAR + Math.hypot(line[0][0] - line[line.length - 1][0], line[0][2] - line[line.length - 1][2])) continue
       const side = this.random() < 0.5 ? 1 : -1
       const stretches = this.sidewalks.stretches(link, side)
       if (!stretches.length) continue

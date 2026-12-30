@@ -18,6 +18,7 @@ export interface Surroundings {
   conflict(approach: NavApproach, movement: Movement): boolean
   vehicles: readonly Obstacle[]
   crossingBusy(walkId: string): boolean
+  riderBeside?(car: { x: number; z: number; heading: number }): boolean
 }
 
 /** Something to do at a point along a planned path. */
@@ -29,6 +30,8 @@ export interface PlannedAction {
   signal?: { side: 'left' | 'right'; until: number }
   /** Comes to a full stop here, where there is no stop line to do it for. */
   stop?: boolean
+  /** In a lesson, waits here for the learner's GO, after a full stop or just slowing. */
+  gate?: 'stop' | 'yield'
 }
 
 const NOBODY: Surroundings = { conflict: () => false, vehicles: [], crossingBusy: () => false }
@@ -45,6 +48,11 @@ const LOOK = 45
 const BRAKING = 1.6
 const MAX_SECONDS = 90
 const MAX_PLAN_SECONDS = 400
+/** A stop in a lesson is a full one even if GO comes at once. */
+const GATE_HOLD = 0.8
+/** GO may be given this close to a gate. */
+const GATE_REACH = 22
+const ROLL_THROUGH = 4.5
 const GIVE_UP = 260
 
 export class TextbookDriverAI {
@@ -60,6 +68,16 @@ export class TextbookDriverAI {
   private planned = 0
   private planSignal: PlannedAction['signal'] | null = null
   private planStopped = 0
+  /** In a lesson: does exactly what the plan says and no more, apart from obeying lights. */
+  private literal = false
+  private told = false
+  /** A yield being rolled through, with GO already given. */
+  private rolling = 0
+  paused = false
+  /** Standing at a gate, waiting for GO. */
+  waiting = false
+  /** Close enough to a gate for GO to mean something, and not facing a red light. */
+  canGo = false
   private input: DriveInput = { steer: 0, throttle: 0, brake: 0, analogSteer: true }
   private s = 0
   private finish = 0
@@ -68,6 +86,8 @@ export class TextbookDriverAI {
   /** The light it has decided to stop at, so it does not change its mind as it slows down. */
   private stoppingAt = NaN
   private elapsed = 0
+  /** Seconds it may take. Without a limit, it also never minds how far off the player is. */
+  private limit = MAX_SECONDS
   private said = new Set<string>()
   private demos = 0
   private point = { x: 0, y: 0, z: 0, heading: 0 }
@@ -152,12 +172,46 @@ export class TextbookDriverAI {
     this.say('start', 'Watch the gold car drive your plan.')
   }
 
+  /**
+   * Drives a learner's plan in live traffic, literally: with no stop or yield planned, it does neither.
+   * It waits at each gate until `go`.
+   */
+  startLesson(path: DrivePath, actions: readonly PlannedAction[], onAction: (id: number) => void): void {
+    this.startPlan(path, actions, onAction)
+    this.literal = true
+    const { streets } = this
+    // It still keeps its distance from a car ahead in its own lane.
+    this.around = { ...NOBODY, get vehicles() { return streets.vehicles } }
+    this.told = this.paused = this.waiting = this.canGo = false
+    this.rolling = 0
+  }
+
+  /** Follows a set path the textbook way, in live traffic. */
+  startOn(path: DrivePath, finish: number): void {
+    this.stop()
+    this.finish = finish
+    this.begin(path)
+    this.limit = Infinity
+  }
+
+  /** Meters along the path to the middle of the car. */
+  get along(): number {
+    return this.s
+  }
+
+  /** The learner says it is clear. */
+  go(): void {
+    if (this.canGo) this.told = true
+    this.paused = false
+  }
+
   private begin(path: DrivePath): void {
     this.route = path
     path.sample(0, this.point)
     this.physics.placeAt(this.point.x, this.point.y, this.point.z, this.point.heading)
     this.s = this.cleared = this.stopped = this.elapsed = 0
     this.stoppingAt = NaN
+    this.limit = this.plan ? MAX_PLAN_SECONDS : MAX_SECONDS
     this.said.clear()
     this.active = true
     this.bus.emit('demoChanged', true)
@@ -168,6 +222,7 @@ export class TextbookDriverAI {
     this.active = false
     this.route = null
     this.plan = null
+    this.literal = this.waiting = this.canGo = false
     this.around = this.streets
     this.bus.emit('demoChanged', false)
   }
@@ -187,28 +242,40 @@ export class TextbookDriverAI {
     let target = route.speedAt(this.s, 35, BRAKING) * 0.9
     let gap = this.traffic(route)
     let signal: 'off' | 'left' | 'right' = 'off'
+    let red = false
     for (const mark of route.marks) {
       if (mark.kind === 'turn') {
-        if (front >= mark.s - mark.lead && this.s <= mark.end) {
+        // Wide roundabout exits take longer to leave, and the signal has to last until then.
+        if (front >= mark.s - mark.lead && this.s <= mark.end + (mark.lead < 20 ? 6 : 0)) {
           if (!this.plan) signal = mark.side
           // Slow from before the corner until the car is straight again.
           if (this.s >= mark.end - 24) target = Math.min(target, TURN_SPEED)
           else if (mark.lead >= 20 && front > mark.s - 18) target = Math.min(target, TURN_SPEED + 2)
           if (this.plan) continue
+          if (mark.side === 'right' && mark.lead >= 20 && front > mark.begin - 14 && front < mark.begin + 1.5 && this.around.riderBeside?.(car)) {
+            gap = Math.min(gap, Math.max(0, mark.begin - front))
+            this.say('rider', 'Someone is in the bike lane. They go first.')
+          }
           if (mark.lead < 20) this.say('exit', 'Signaling right to leave the roundabout.')
           else this.say(`signal:${mark.side}`, `Signaling ${mark.side}, a hundred feet before the turn.`)
         }
         continue
       }
       if (mark.s <= this.cleared) continue
+      if (this.literal && !(mark.kind === 'control' && mark.ref.plan)) continue
       if (mark.s - front > LOOK) break
       const stop = this.hold(mark, mark.s - front, time, speed)
-      if (stop !== null) gap = Math.min(gap, Math.max(0, stop))
+      if (stop === null) continue
+      gap = Math.min(gap, Math.max(0, stop))
+      red ||= mark.s - front < GATE_REACH
     }
     if (this.plan) {
       gap = Math.min(gap, this.followPlan(this.plan, front, speed))
       signal = this.planSignal?.side ?? 'off'
     }
+    if (red) this.canGo = false
+    if (this.literal && this.rolling && front > this.rolling - 12) target = Math.min(target, ROLL_THROUGH)
+    if (this.paused) gap = 0
     // Aims a little short, so the lag in the pedals does not carry it past.
     if (gap !== Infinity) target = Math.min(target, gap < 0.6 ? 0 : Math.sqrt(2 * BRAKING * (gap - 0.4)))
     this.drive(route, target, speed)
@@ -218,16 +285,18 @@ export class TextbookDriverAI {
       else this.physics.toggleSignal(signal)
     }
 
-    const far = !this.plan && Math.hypot(car.x - player.x, car.z - player.z) > GIVE_UP
-    if (far || this.elapsed > (this.plan ? MAX_PLAN_SECONDS : MAX_SECONDS) || this.s >= this.finish || (route.complete && this.s >= route.end - 4)) this.stop()
+    const far = !this.plan && this.limit !== Infinity && Math.hypot(car.x - player.x, car.z - player.z) > GIVE_UP
+    if (far || this.elapsed > this.limit || this.s >= this.finish || (route.complete && this.s >= route.end - 4)) this.stop()
   }
 
   /** Carries out the learner's actions in order. Returns the room left before a stop she asked for. */
   private followPlan(plan: PlannedAction[], front: number, speed: number): number {
     if (this.planSignal && this.s > this.planSignal.until) this.planSignal = null
     let action = plan[this.planned]
+    this.waiting = this.canGo = false
+    if (this.rolling && front > this.rolling + 6) this.rolling = 0
     // Cars stop a little short, so an action counts as reached just before its point.
-    while (action && !action.stop && front >= action.s - (action.signal ? 0 : 1)) {
+    while (action && !action.stop && !action.gate && front >= action.s - (action.signal ? 0 : 1)) {
       if (action.signal) {
         this.planSignal = action.signal
         this.say(`signal:${action.id}`, `Signaling ${action.signal.side}, where your plan says to.`)
@@ -235,6 +304,7 @@ export class TextbookDriverAI {
       this.onAction(action.id)
       action = plan[++this.planned]
     }
+    if (action?.gate) return this.gate(action, front, speed)
     if (!action?.stop || action.s - front > LOOK) return Infinity
     if (speed < 0.1 && action.s - front < 2.5) {
       if (!this.planStopped) this.onAction(action.id)
@@ -246,6 +316,29 @@ export class TextbookDriverAI {
       }
     }
     return Math.max(0, action.s - front)
+  }
+
+  /** Room left before a place where the car waits for the learner. */
+  private gate(action: PlannedAction, front: number, speed: number): number {
+    const ahead = action.s - front
+    if (ahead > LOOK) return Infinity
+    this.canGo = ahead < GATE_REACH
+    const still = speed < 0.1 && ahead < 2.5
+    if (still) {
+      if (!this.planStopped) this.onAction(action.id)
+      this.planStopped += PHYSICS_DT
+    }
+    this.waiting = still && !this.told
+    const ready = action.gate === 'yield' || this.planStopped >= GATE_HOLD
+    if (!this.told || !ready) return Math.max(0, ahead)
+    if (!this.planStopped) {
+      this.onAction(action.id)
+      this.rolling = action.s
+    }
+    this.planStopped = 0
+    this.told = this.canGo = false
+    this.planned++
+    return Infinity
   }
 
   /** Keeps `s` at the point on the path beside the car. */
@@ -343,7 +436,7 @@ export class TextbookDriverAI {
         this.stoppingAt = mark.s
         return stop
       }
-      const unprotected = side === 'left' && light !== 'yellow' && (!arrow || light === 'flashing_yellow')
+      const unprotected = !this.literal && side === 'left' && light !== 'yellow' && (!arrow || light === 'flashing_yellow')
       if (unprotected && this.around.conflict(approach, 'turnLeft')) {
         this.say('oncoming', arrow ? 'Flashing yellow arrow. Oncoming traffic goes first.' : 'Turning left, so oncoming traffic goes first.')
         return stop
@@ -355,7 +448,7 @@ export class TextbookDriverAI {
       if (ahead > 14) return null
       this.say('yield', control.roundabout ? 'Slowing to yield to everyone already in the roundabout.' : 'Yield sign. Slowing down to look.')
       if (this.around.conflict(approach, control.roundabout ? 'enterRoundabout' : 'cross')) return stop
-      return ahead < 1.5 ? pass() : null
+      return ahead < 0.6 ? pass() : null
     }
 
     if (speed < 0.1 && ahead < 2.5) this.stopped += PHYSICS_DT

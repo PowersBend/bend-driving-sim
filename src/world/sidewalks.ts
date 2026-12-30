@@ -79,7 +79,15 @@ export class Sidewalks {
     let total = 0
     const line = link.centerline
     for (let i = 1; i < line.length; i++) total += Math.hypot(line[i][0] - line[i - 1][0], line[i][2] - line[i - 1][2])
-    const near = this.paved.filter((p) => this.overlaps(p, link))
+    const reach = Math.max(-link.edges[0], link.edges[1]) + CURB
+    let [minX, maxX, minZ, maxZ] = [Infinity, -Infinity, Infinity, -Infinity]
+    for (const [x, , z] of line) {
+      minX = Math.min(minX, x - reach)
+      maxX = Math.max(maxX, x + reach)
+      minZ = Math.min(minZ, z - reach)
+      maxZ = Math.max(maxZ, z + reach)
+    }
+    const near = this.paved.filter((p) => maxX >= p.minX && minX <= p.maxX && maxZ >= p.minZ && minZ <= p.maxZ)
     const point = { x: 0, y: 0, z: 0, heading: 0 }
     let from = NaN
     let last = 0
@@ -98,14 +106,6 @@ export class Sidewalks {
     close()
     this.cache.set(key, found)
     return found
-  }
-
-  private overlaps(p: Paved, link: NavLink): boolean {
-    const reach = Math.max(-link.edges[0], link.edges[1]) + CURB
-    const xs = link.centerline.map((point) => point[0])
-    const zs = link.centerline.map((point) => point[2])
-    return Math.max(...xs) + reach >= p.minX && Math.min(...xs) - reach <= p.maxX
-      && Math.max(...zs) + reach >= p.minZ && Math.min(...zs) - reach <= p.maxZ
   }
 }
 

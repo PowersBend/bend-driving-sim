@@ -7,7 +7,7 @@ import type { DriverSample } from '../rules/OregonRulesEngine.ts'
 import type { RoadNetwork } from '../world/laneGraph.ts'
 import { PlanGrader } from './PlanGrader.ts'
 import {
-  BEHIND_LINE, controlNear, judgePin, missingPins, planFromSketch, signalUntil, type PlannedPath, type Placed, type Spot,
+  BEHIND_LINE, BEHIND_WALK, controlNear, judgePin, missingPins, planFromSketch, signalUntil, type PlannedPath, type Placed, type Spot,
 } from './planPath.ts'
 import type { PlannedAction, TextbookDriverAI } from './TextbookDriverAI.ts'
 
@@ -22,7 +22,16 @@ const PULL_OFF = 14
 const SAME_PLACE = 3
 
 const NAMES: Record<PinKind, string> = {
-  signalLeft: 'Signal Left', signalRight: 'Signal Right', fullStop: 'Full Stop', yield: 'Yield', mirrors: 'Check Mirrors',
+  signalLeft: 'Signal Left', signalRight: 'Signal Right', fullStop: 'Full Stop', yield: 'Yield', mirrors: 'Check Mirrors', bikeLane: 'Check Bike Lane',
+}
+const ALL_PINS = Object.keys(NAMES) as PinKind[]
+
+/** What a lesson asks for: a route to `goal`, planned with only some of the pins. */
+export interface LessonPlan {
+  goal: Spot
+  chips: readonly PinKind[]
+  /** What to do once the route is drawn. */
+  hint: string
 }
 const DRAW = 'Draw your route: drag from your car through the intersection.'
 const PINS = 'Now add pins: tap an action below, then tap the ribbon. Or drag it there.'
@@ -48,6 +57,7 @@ export class SketchPlanner {
   private grader: PlanGrader | null = null
   private warned = false
   private nextId = 1
+  private lesson: LessonPlan | null = null
   private spot = { x: 0, y: 0, z: 0, heading: 0 }
 
   constructor(bus: EventBus, network: RoadNetwork, ghost: TextbookDriverAI, carLength: number) {
@@ -62,18 +72,53 @@ export class SketchPlanner {
 
   /** True while planning has the screen and driving is paused. */
   get open(): boolean {
-    return this.phase === 'planning' || this.phase === 'preview'
+    return this.phase === 'planning' || this.phase === 'preview' || this.phase === 'running'
   }
 
   /** Opens the planner, keeping the last plan if the car has not left its start. */
-  start(car: Placed): void {
+  start(car: Placed, lesson: LessonPlan | null = null): void {
     this.car = { x: car.x, y: car.y, z: car.z, heading: car.heading }
     this.grader = null
     this.phase = 'planning'
+    if (lesson !== this.lesson) this.erase()
+    this.lesson = lesson
     if (!this.origin || Math.hypot(car.x - this.origin.x, car.z - this.origin.z) > SAME_PLACE) this.erase()
     for (const pin of this.pins) this.judge(pin)
-    this.tip = this.path ? PINS : DRAW
+    for (const pin of this.pins) pin.lit = false
+    this.tip = this.path ? this.pinTip : this.drawTip
     this.changed()
+  }
+
+  /** Hands a lesson the plan to play out. Null if there is no route yet. */
+  run(): { path: PlannedPath; pins: readonly PlanPin[] } | null {
+    if (this.phase !== 'planning' || !this.path) return null
+    this.cancel()
+    this.armed = this.selected = null
+    for (const pin of this.pins) pin.lit = false
+    this.phase = 'running'
+    this.changed()
+    return { path: this.path, pins: this.pins }
+  }
+
+  /** Shows a pin as carried out. */
+  light(id: number): void {
+    const pin = this.pins.find((p) => p.id === id)
+    if (!pin) return
+    pin.lit = true
+    this.changed()
+  }
+
+  say(tip: string): void {
+    this.tip = tip
+    this.changed()
+  }
+
+  private get pinTip(): string {
+    return this.lesson?.hint ?? PINS
+  }
+
+  private get drawTip(): string {
+    return this.lesson ? 'Draw your route: drag from your car to the flag.' : DRAW
   }
 
   /** Back to ordinary driving with nothing on the road. */
@@ -89,6 +134,7 @@ export class SketchPlanner {
 
   /** For when the car is moved somewhere else. */
   forget(): void {
+    this.lesson = null
     this.erase()
     this.close()
   }
@@ -96,7 +142,7 @@ export class SketchPlanner {
   clear(): void {
     if (this.phase !== 'planning') return
     this.erase()
-    this.tip = DRAW
+    this.tip = this.drawTip
     this.changed()
   }
 
@@ -106,7 +152,7 @@ export class SketchPlanner {
       this.tip = 'Draw your route first, then add pins to it.'
     } else {
       this.armed = this.armed === kind ? null : kind
-      this.tip = this.armed ? 'Tap the ribbon where you want it.' : PINS
+      this.tip = this.armed ? 'Tap the ribbon where you want it.' : this.pinTip
     }
     this.changed()
   }
@@ -116,7 +162,7 @@ export class SketchPlanner {
     this.pins = this.pins.filter((p) => p !== this.selected)
     this.selected = null
     this.rejudge()
-    this.tip = PINS
+    this.tip = this.pinTip
     this.changed()
   }
 
@@ -176,14 +222,16 @@ export class SketchPlanner {
     const length = stroke.reduce((sum, p, i) => (i ? sum + Math.hypot(p.x - stroke[i - 1].x, p.z - stroke[i - 1].z) : 0), 0)
     if (length >= MIN_STROKE) {
       const match = planFromSketch(this.network, stroke, this.car)
-      if (match.ok) {
+      if (match.ok && this.lesson && match.path.nearest(this.lesson.goal.x, this.lesson.goal.z).distance > 7) {
+        this.tip = 'This lesson goes to the flag. Draw all the way there.'
+      } else if (match.ok) {
         this.erase()
         this.path = match.path
         this.origin = this.car
         const lane = match.path.targets.find((t) => t.kind === 'lane')
-        this.tip = lane ? `This route moves into the ${lane.side} lane first, so signal ${lane.side} early. ${PINS}` : PINS
+        this.tip = lane ? `This route moves into the ${lane.side} lane first, so signal ${lane.side} early. ${this.pinTip}` : this.pinTip
       } else this.tip = match.reason
-    } else if (this.path) this.tip = PINS
+    } else if (this.path) this.tip = this.pinTip
     this.changed()
   }
 
@@ -247,8 +295,18 @@ export class SketchPlanner {
     this.changed()
   }
 
+  /** Names of the pins the plan still needs. */
+  get missingNames(): string[] {
+    return [...new Set(this.missing().map(({ kind }) => NAMES[kind]))]
+  }
+
+  /** Names of these pins, less those already on the ribbon. A full stop is as good as a yield. */
+  lacking(kinds: readonly PinKind[]): string[] {
+    return kinds.filter((kind) => !this.pins.some((p) => p.kind === kind || (kind === 'yield' && p.kind === 'fullStop'))).map((kind) => NAMES[kind])
+  }
+
   private missingTip(): string {
-    const names = [...new Set(this.missing().map(({ kind }) => NAMES[kind]))]
+    const names = this.missingNames
     return names.length ? `Your plan still needs: ${names.join(', ')}. Look for the amber “?” on the ribbon.` : ''
   }
 
@@ -312,6 +370,8 @@ export class SketchPlanner {
     if (pin.kind === 'fullStop' || pin.kind === 'yield') {
       const line = controlNear(path, s, LINE_SNAP + BEHIND_LINE)
       if (line && Math.abs(line.s - BEHIND_LINE - s) < LINE_SNAP) s = line.s - BEHIND_LINE
+      const walk = line ? undefined : path.marks.find((m) => m.kind === 'walk' && Math.abs(m.s - BEHIND_WALK - s) < LINE_SNAP)
+      if (walk) s = walk.s - BEHIND_WALK
     }
     // The bumper starts this far along already.
     pin.s = Math.max(this.carLength / 2 + 1, Math.min(path.end - 1, s))
@@ -346,8 +406,10 @@ export class SketchPlanner {
       selected: this.selected?.id ?? null,
       pins: this.pins,
       // Before the first pin, a road full of question marks would only confuse.
-      missing: this.phase === 'preview' || (this.phase === 'planning' && this.pins.length) ? this.missing() : [],
+      missing: this.phase === 'preview' || (this.phase === 'planning' && this.pins.length && !this.lesson) ? this.missing() : [],
       tip: this.tip,
+      chips: this.lesson?.chips ?? ALL_PINS,
+      lesson: !!this.lesson,
     }
     this.bus.emit('plannerChanged', view)
   }

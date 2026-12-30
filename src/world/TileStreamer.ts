@@ -77,6 +77,16 @@ export class TileStreamer {
     return this.tiles.has(id) || !this.available.has(id)
   }
 
+  /** True once every tile around the car is loaded. */
+  get settled(): boolean {
+    if (!this.manifest || this.loading.size) return false
+    for (const id of this.available) {
+      const [tx, tz] = id.split('_').map(Number)
+      if (this.wanted(tx, tz) && !this.tiles.has(id)) return false
+    }
+    return true
+  }
+
   update(x: number, z: number): void {
     if (!this.manifest) return
     this.backdrop.position.x = x

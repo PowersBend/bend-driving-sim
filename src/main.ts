@@ -5,25 +5,33 @@ import { describeGamepad } from './controls/GamepadInput.ts'
 import { InputManager } from './controls/InputManager.ts'
 import type { ControlMode } from './controls/types.ts'
 import { PlannerPointer } from './controls/PlannerPointer.ts'
-import { EventBus, type SpawnPoint, type TrafficDensity } from './events.ts'
+import { EventBus, type GameMode, type SpawnPoint, type TrafficDensity } from './events.ts'
+import { ExamRoute } from './modes/ExamRoute.ts'
 import { nextJunction } from './modes/planPath.ts'
 import { SketchPlanner } from './modes/SketchPlanner.ts'
 import { TextbookDriverAI } from './modes/TextbookDriverAI.ts'
+import { TutorialCourse } from './modes/TutorialCourse.ts'
 import { BuildingCollider } from './physics/buildingCollision.ts'
 import { PHYSICS_DT, VehiclePhysics, type VehicleState } from './physics/VehiclePhysics.ts'
 import { DEFAULT_VEHICLE } from './physics/vehicles.ts'
 import { InstructorFeedback } from './rules/InstructorFeedback.ts'
 import { OregonRulesEngine } from './rules/OregonRulesEngine.ts'
+import { DashGps } from './ui/DashGps.ts'
 import { DebugHud } from './ui/DebugHud.ts'
+import { ExamBar } from './ui/ExamBar.ts'
 import { GearBadge } from './ui/GearBadge.ts'
 import { DemoButton } from './ui/DemoButton.ts'
+import { LessonPanel } from './ui/LessonPanel.ts'
+import { ModeHub } from './ui/ModeHub.ts'
 import { ModeSelector } from './ui/ModeSelector.ts'
 import { PlannerToolbar } from './ui/PlannerToolbar.ts'
+import { ReportCardModal } from './ui/ReportCardModal.ts'
 import { RewindButton } from './ui/RewindButton.ts'
 import { ScoreToast } from './ui/ScoreToast.ts'
 import { CityMap } from './ui/CityMap.ts'
+import { Breadcrumbs } from './world/Breadcrumbs.ts'
 import { CameraRig } from './world/CameraRig.ts'
-import { loadCityMap } from './world/cityMap.ts'
+import { loadAllNav, loadCityMap } from './world/cityMap.ts'
 import { disposeModel, loadVehicleModel } from './world/loadVehicleModel.ts'
 import { createPlaceholderModel } from './world/placeholderModel.ts'
 import { ghostModel } from './world/ghostModel.ts'
@@ -31,6 +39,7 @@ import { PedestrianManager } from './world/PedestrianManager.ts'
 import { TrafficManager, type Obstacle } from './world/TrafficManager.ts'
 import { HorizonRing } from './world/HorizonRing.ts'
 import { IntersectionProps } from './world/IntersectionProps.ts'
+import { LessonMarkers } from './world/LessonMarkers.ts'
 import { PlanOverlay } from './world/PlanOverlay.ts'
 import { TileStreamer } from './world/TileStreamer.ts'
 import { VehicleRig, type GroundPose } from './world/VehicleRig.ts'
@@ -87,14 +96,57 @@ const ghost = new TextbookDriverAI(bus, DEFAULT_VEHICLE, {
     return traffic.vehicles
   },
   crossingBusy: (walk) => pedestrians.blocking(walk),
+  riderBeside: (car) => traffic.riderBeside(car),
 })
 const planner = new SketchPlanner(bus, traffic.network, ghost, DEFAULT_VEHICLE.length)
-const planOverlay = new PlanOverlay((x, z, from) => tiles.heightAt(x, z, from))
+const heightAt = (x: number, z: number, from: number) => tiles.heightAt(x, z, from)
+const planOverlay = new PlanOverlay(heightAt)
+const markers = new LessonMarkers(heightAt)
+const breadcrumbs = new Breadcrumbs(heightAt)
+const exam = new ExamRoute(bus, loadAllNav)
+/** The car was just put somewhere, and the map has not caught up yet. */
+let arriving = false
+const course = new TutorialCourse(DEFAULT_VEHICLE, traffic, pedestrians, planner, {
+  ready: (x, z) => !arriving && tiles.settled && navVersion === tiles.navVersion && tiles.ready(x, z),
+  move: (x, y, z, heading) => {
+    away = true
+    placeCar({ x, y, z, heading })
+  },
+  frame: (x, y, z, yaw, span, aside) => {
+    // Several blocks fit a wide screen best lying across it.
+    if (span > 150 && innerWidth > innerHeight * 1.2) {
+      yaw += Math.PI / 2
+      span *= 0.48
+    }
+    // Upright phones have no width to spare.
+    const right = aside * THREE.MathUtils.clamp(innerWidth / innerHeight - 0.6, 0, 1)
+    // Back a little, so the buttons along the bottom do not cover the start.
+    const back = span * 0.06
+    cameras.raise(x - Math.cos(yaw) * right - Math.sin(yaw) * back, tiles.heightAt(x, z, y), z + Math.sin(yaw) * right - Math.cos(yaw) * back, yaw, span, HIGHEST_LESSON)
+  },
+  seat: (time) => {
+    rules.skipTo(time)
+    home = null
+    cameras.setView('cockpit')
+    setGameMode('free')
+    bus.emit('coach', 'Same scene, and now you are driving. Take your time.')
+  },
+  now: () => rules.time,
+  show: (state) => {
+    const { y } = physics.state
+    Object.assign(physics.state, state, { y })
+  },
+}, (view) => {
+  bus.emit('courseChanged', view)
+  holdDriving()
+})
 /** The player's car as the others see it. */
 const playerCar: Obstacle = {
   x: 0, z: 0, heading: 0, speed: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width,
 }
 let bubbleSteps = 0
+/** Lessons may lift the camera this high, to fit several blocks. */
+const HIGHEST_LESSON = 235
 let navVersion = 0
 let mascotUnlocked = false
 // The simple box SUV stands in until the real model arrives, and stays if it cannot load.
@@ -102,7 +154,8 @@ let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICL
 let ghostRig = new VehicleRig(ghostModel(createPlaceholderModel(DEFAULT_VEHICLE)), DEFAULT_VEHICLE)
 ghostRig.root.visible = false
 const cameras = new CameraRig(DEFAULT_VEHICLE)
-scene.add(horizon.group, tiles.group, props.group, traffic.group, pedestrians.group, rig.root, ghostRig.root, planOverlay.group)
+scene.add(horizon.group, tiles.group, props.group, traffic.group, pedestrians.group, rig.root, ghostRig.root, planOverlay.group,
+  markers.group, breadcrumbs.mesh)
 loadVehicleModel(DEFAULT_VEHICLE)
   .then((model) => {
     // Copied first, because the rig takes the model apart.
@@ -116,6 +169,7 @@ loadVehicleModel(DEFAULT_VEHICLE)
     disposeModel(rig.root)
     rig = loaded
     if (mascotUnlocked) rig.showMascot()
+    rig.showGps(gpsPicture)
     scene.add(rig.root)
   })
   .catch((error: unknown) => console.warn('Keeping the placeholder SUV: the vehicle model did not load.', error))
@@ -126,10 +180,13 @@ const previous: VehicleState = { ...physics.state }
 const shown: VehicleState = { ...physics.state }
 const pose: GroundPose = { y: 0, slope: 0, bank: 0 }
 
+/** Where driving begins, and the exam too. */
+let downtown: SpawnPoint | null = null
 tiles.start()
   .then(({ spawn }) => {
     const [x, y, z] = spawn.position
-    spawnAt({ x, y, z, heading: spawn.heading })
+    downtown = { x, y, z, heading: spawn.heading }
+    spawnAt(downtown)
   })
   .catch((error: unknown) => console.error('The Bend map did not load. Run scripts/bake_bend_tiles.py.', error))
 
@@ -142,10 +199,15 @@ function setMapOpen(open: boolean): void {
 }
 
 /** Puts the car at rest somewhere new, with the camera and ground pose already there. */
-function spawnAt({ x, y, z, heading }: SpawnPoint): void {
+function spawnAt(spot: SpawnPoint): void {
+  planner.forget()
+  placeCar(spot)
+}
+
+function placeCar({ x, y, z, heading }: SpawnPoint): void {
+  arriving = true
   physics.placeAt(x, y, z, heading)
   rules.reset()
-  planner.forget()
   ghost.stop()
   traffic.reset()
   pedestrians.reset()
@@ -156,6 +218,7 @@ function spawnAt({ x, y, z, heading }: SpawnPoint): void {
 }
 
 bus.on('spawnRequested', (spawn) => {
+  if (mode !== 'free') setGameMode('free')
   spawnAt(spawn)
   setMapOpen(false)
 })
@@ -167,6 +230,11 @@ function applyMode(mode: ControlMode): void {
   bus.emit('modeChanged', mode)
 }
 bus.on('action', (action) => {
+  if (course.active) {
+    if (action === 'togglePlanner') runCourse(course.phase === 'menu' ? 'exit' : 'menu')
+    return
+  }
+  if (examPaused()) return
   if (planner.open) {
     if (action === 'togglePlanner') planner.close()
     return
@@ -174,7 +242,10 @@ bus.on('action', (action) => {
   if (action === 'toggleMap') setMapOpen(!mapOpen)
   // The map also pauses driving.
   else if (mapOpen) return
-  else if (action === 'togglePlanner') openPlanner()
+  else if (action === 'togglePlanner') {
+    if (exam.active) bus.emit('coach', 'Press Finish and Grade first, then open the tutorials.')
+    else setGameMode('tutorials')
+  } else if (exam.active && exam.kind === 'exam' && action === 'ghostDemo') bus.emit('coach', 'No demonstrations during the exam. You can do this!')
   else if (action === 'signalLeft') physics.toggleSignal('left')
   else if (action === 'signalRight') physics.toggleSignal('right')
   else if (action === 'toggleGear') physics.toggleGear()
@@ -187,22 +258,30 @@ bus.on('action', (action) => {
     // Everyone else goes back to the same moment on the signal clock.
     traffic.rewindTo(rules.time)
     pedestrians.rewindTo(rules.time)
+    exam.rewind(rules.time)
     ghost.stop()
     Object.assign(previous, physics.state)
     cameras.snap(physics.state.heading)
   }
 })
-new DebugHud(ui, bus)
+const corner = document.createElement('div')
+corner.className = 'hud-left'
+ui.append(corner)
+new DebugHud(corner, bus)
 new GearBadge(ui, bus)
 const toolbar = document.createElement('div')
 toolbar.className = 'hud-toolbar'
 ui.append(toolbar)
+new ModeHub(toolbar, corner, bus)
 new ModeSelector(toolbar, bus)
 new CityMap(toolbar, ui, bus, loadCityMap)
 new RewindButton(toolbar, bus)
 new DemoButton(toolbar, bus)
 new PlannerToolbar(toolbar, ui, bus)
+new LessonPanel(ui, bus)
+new ExamBar(corner, ui, bus)
 new ScoreToast(ui, bus)
+new ReportCardModal(ui, bus)
 bus.on('mascotUnlocked', () => {
   mascotUnlocked = true
   rig.showMascot()
@@ -244,6 +323,122 @@ function toggleDemo(): void {
   if (!ghost.start(traffic.network, playerCar)) bus.emit('coach', 'Drive onto a street, facing the way traffic goes, then ask again.')
 }
 
+// -- game modes
+
+let mode: GameMode = 'free'
+/** Where the learner was parked before a lesson took the car away. */
+let home: SpawnPoint | null = null
+let away = false
+/** The sketch tool opens once the map around the car is back. */
+let sketchSoon = false
+/** The signal clock while the ghost shows a missed maneuver; NaN otherwise. */
+let replayTime = NaN
+
+const examPaused = () => exam.active && exam.phase !== 'driving'
+
+/** Takes the driving controls away whenever something else has the screen. */
+function holdDriving(): void {
+  input.suspend(planner.open || course.active || examPaused())
+}
+
+function setGameMode(next: GameMode): void {
+  sketchSoon = false
+  if (next !== 'tutorials') {
+    course.exit()
+    if (home && away) spawnAt(home)
+    home = null
+    away = false
+  }
+  if (next !== 'exam') {
+    stopReplay()
+    exam.exit()
+  }
+  mode = next
+  if (next === 'tutorials' && !course.active) {
+    if (planner.open) planner.close()
+    ghost.stop()
+    const { x, y, z, heading } = physics.state
+    home = { x, y, z, heading }
+    away = false
+    course.openMenu()
+  } else if (next === 'exam' && (!exam.active || exam.phase === 'report')) {
+    if (planner.phase !== 'off') planner.close()
+    ghost.stop()
+    exam.choose()
+  }
+  bus.emit('gameModeChanged', next)
+}
+bus.on('gameModeSelected', (next) => {
+  if (!mapOpen) setGameMode(next)
+})
+bus.on('examChanged', holdDriving)
+
+function runCourse(type: 'menu' | 'exit'): void {
+  if (type === 'menu') course.openMenu()
+  else setGameMode('free')
+}
+bus.on('courseCommand', (command) => {
+  const { type } = command
+  if (type === 'start') course.start(command.id)
+  else if (type === 'menu' || type === 'exit') runCourse(type)
+  else if (type === 'sketch') {
+    if (mode !== 'free') setGameMode('free')
+    sketchSoon = true
+  } else course[type]()
+})
+
+bus.on('examCommand', (command) => {
+  const { type } = command
+  if (type === 'finish') exam.finish()
+  else if (type === 'close') setGameMode('free')
+  else if (type === 'again') exam.choose()
+  else if (type === 'endReplay') stopReplay()
+  else if (type === 'replay') startReplay(command.index)
+  else if (type === 'start' && downtown) {
+    spawnAt(downtown)
+    void exam.start(command.kind, downtown)
+  }
+})
+
+function startReplay(index: number): void {
+  const show = exam.replay(index)
+  if (!show) return
+  const spot = { x: 0, y: 0, z: 0, heading: 0 }
+  show.path.sample(0, spot)
+  spawnAt(spot)
+  replayTime = rules.time
+  cameras.setView('chase')
+  ghost.startOn(show.path, show.finish)
+}
+
+function stopReplay(): void {
+  if (replayTime !== replayTime) return
+  rules.skipTo(replayTime)
+  replayTime = NaN
+  ghost.stop()
+  rig.root.visible = true
+  exam.endReplay()
+}
+
+/** The ghost takes the place of the learner's car, so the camera and traffic follow it. */
+function stepReplay(): void {
+  Object.assign(previous, physics.state)
+  replayTime += PHYSICS_DT
+  updatePlayerCar()
+  ghost.step(replayTime, playerCar)
+  Object.assign(physics.state, ghost.physics.state, { y: physics.state.y })
+  if (++bubbleSteps % 2 === 0) {
+    traffic.step(BUBBLE_DT, replayTime, playerCar)
+    pedestrians.step(BUBBLE_DT, replayTime, playerCar, traffic.vehicles)
+  }
+  if (!ghost.active) stopReplay()
+}
+
+const gps = new DashGps(bus)
+const gpsPicture = new THREE.CanvasTexture(gps.canvas)
+gpsPicture.flipY = false
+gpsPicture.colorSpace = THREE.SRGBColorSpace
+
 // -- the route planner
 
 /** Mounted only while planning. */
@@ -256,8 +451,7 @@ const PICK_PIXELS = 30
 const ORBIT_SPEED = 0.005
 
 function openPlanner(): void {
-  // Wait for the last swoop to finish, and for a road to plan on.
-  if (!cameras.grounded || !tiles.ready(physics.state.x, physics.state.z)) return
+  sketchSoon = false
   ghost.stop()
   const { x, y, z, heading } = physics.state
   const ahead = nextJunction(traffic.network, physics.state)
@@ -291,7 +485,7 @@ function groundAt(x: number, y: number): { x: number; z: number; reach: number }
 const gestures = {
   press(x: number, y: number) {
     const spot = groundAt(x, y)
-    if (spot) planner.press(spot, spot.reach)
+    if (spot && !course.spot(spot, spot.reach)) planner.press(spot, spot.reach)
   },
   drag(x: number, y: number) {
     const spot = groundAt(x, y)
@@ -304,13 +498,13 @@ const gestures = {
   twist: (angle: number) => cameras.craneOrbit(angle, 0),
   zoom: (factor: number) => cameras.craneZoom(factor),
   remove: () => planner.removeSelected(),
-  close: () => planner.close(),
+  close: () => bus.emit('action', 'togglePlanner'),
 }
 
 bus.on('plannerChanged', (view) => {
   const planning = planner.open
   if (planning !== !!pointer) {
-    input.suspend(planning)
+    holdDriving()
     pointer?.dispose()
     pointer = planning ? new PlannerPointer(canvas, gestures) : null
     if (!planning) cameras.lower()
@@ -421,10 +615,30 @@ function frame(now: number): void {
   // The map covers the view, so leave the last frame up and draw nothing.
   if (mapOpen) return
 
+  // The sketch tool waits for the last swoop to finish, and for a road to plan on.
+  if (sketchSoon && cameras.grounded && !arriving && tiles.ready(physics.state.x, physics.state.z)) openPlanner()
+  const roadReady = !arriving && tiles.ready(physics.state.x, physics.state.z)
+  if (course.phase === 'running') {
+    pointer?.update(dt)
+    accumulator += dt
+    while (accumulator >= PHYSICS_DT) {
+      Object.assign(previous, physics.state)
+      course.step()
+      accumulator -= PHYSICS_DT
+    }
+    // Several blocks do not fit on the screen, so go along with the car.
+    if (course.tier === 2) cameras.craneTo(physics.state.x, physics.state.z)
+  } else if (replayTime === replayTime) {
+    if (roadReady) accumulator += dt
+    while (accumulator >= PHYSICS_DT && replayTime === replayTime) {
+      stepReplay()
+      accumulator -= PHYSICS_DT
+    }
+  }
   // Driving waits until the planner is closed and the camera is back down.
-  if (planner.open || !cameras.grounded) stepPlanner(dt)
+  else if (planner.open || course.active || examPaused() || !cameras.grounded) stepPlanner(dt)
   // Wait for the road under the car, both at startup and if loading falls behind.
-  else if (tiles.ready(physics.state.x, physics.state.z)) {
+  else if (roadReady) {
     input.update(dt)
     accumulator += dt
     while (accumulator >= PHYSICS_DT) {
@@ -433,6 +647,7 @@ function frame(now: number): void {
       if (collider.impact) bus.emit('bumped', collider.impact)
       rules.step(physics.state, PHYSICS_DT)
       planner.step(physics.state, cameras.glancing, rules.time)
+      exam.step(physics.state, rules.time)
       updatePlayerCar()
       if (++bubbleSteps % 2 === 0) {
         traffic.step(BUBBLE_DT, rules.time, playerCar)
@@ -449,22 +664,32 @@ function frame(now: number): void {
   for (const key of SMOOTHED) shown[key] = previous[key] + (s[key] - previous[key]) * alpha
 
   tiles.update(shown.x, shown.z)
+  arriving = false
   if (navVersion !== tiles.navVersion) {
     navVersion = tiles.navVersion
     rules.loadRoads(tiles.loadedNav())
+    course.loadRoads(tiles.loadedNav())
     props.rebuild(tiles.loadedNav())
     traffic.loadRoads(tiles.loadedNav())
     pedestrians.loadRoads(tiles.loadedNav())
     collider.load([...tiles.loadedNav()].flatMap((nav) => nav.buildings))
   }
-  traffic.draw(rules.time)
+  course.update()
+  // Lessons, previews and replays each run the lights on a clock of their own.
+  const clock = course.live ? course.time : planner.phase === 'preview' ? previewTime : replayTime === replayTime ? replayTime : rules.time
+  traffic.draw(clock)
   pedestrians.draw()
   drawGhost()
-  props.update(planner.phase === 'preview' ? previewTime : rules.time)
+  props.update(clock)
   followGround(dt)
   rig.update(shown, pose, physics.signalLit)
   cameras.update(shown, pose, rig, input.look, dt)
+  rig.root.visible = replayTime !== replayTime
   planOverlay.update(cameras.camera)
+  markers.update(course.goal, course.hazards, cameras.camera, now)
+  const route = exam.phase === 'driving' && !planner.open && exam.exam ? exam.exam.path : null
+  breadcrumbs.update(route, exam.s, pose.y)
+  if (gps.update(now, route, exam.s, shown)) gpsPicture.needsUpdate = true
   horizon.update(cameras.camera)
   aimSun()
 

@@ -170,6 +170,60 @@ export class RoadNetwork {
 /** Picks where to go next; null ends the route. */
 export type Chooser = (from: Leg, exits: Choice[]) => Choice | null
 
+/** What to do at a junction: turn, or at a roundabout, which way out to take (1 is the first). */
+export type Go = 'left' | 'right' | 'straight' | number
+
+/** Follows directions given one per controlled junction, and carries straight on otherwise. */
+export function follow(network: RoadNetwork, directions: readonly Go[]): Chooser {
+  let step = 0
+  let out = 0
+  const straightest = (exits: Choice[]) => exits.reduce<Choice | null>((best, e) => (!best || Math.abs(e.bend) < Math.abs(best.bend) ? e : best), null)
+  return (from, exits) => {
+    const ring = exits.find((e) => e.link.roundabout)
+    const off = exits.find((e) => !e.link.roundabout)
+    if (from.link.roundabout) {
+      if (!off || (ring && --out > 0)) return ring ?? null
+      return off
+    }
+    const go = network.control(from) || ring ? directions[step++] : undefined
+    if (ring) {
+      out = typeof go === 'number' ? go : 2
+      return ring
+    }
+    return (go && exits.find((e) => e.side === go)) || straightest(exits)
+  }
+}
+
+/** The legs a driver comes along to reach the end of `leg`, going back at least `meters`. */
+export function upstream(network: RoadNetwork, leg: Leg, meters: number): Leg[] {
+  const legs = [leg]
+  let length = lengthOf(lanesOf(leg)[0].points)
+  while (length < meters && legs.length < 40) {
+    let best: Leg | null = null
+    let bend = Infinity
+    for (const before of network.legs()) {
+      if (endNode(before) !== startNode(legs[0]) || before.link.roundabout) continue
+      const exit = network.exits(before).find((e) => legKey(e) === legKey(legs[0]))
+      if (!exit || Math.abs(exit.bend) >= bend) continue
+      best = before
+      bend = Math.abs(exit.bend)
+    }
+    if (!best || bend > TURN * 1.5) break
+    legs.unshift(best)
+    length += lengthOf(lanesOf(best)[0].points)
+  }
+  return legs
+}
+
+/** A route that comes along `legs`, then does as `then` says. */
+export function routeAlong(network: RoadNetwork, legs: readonly Leg[], lane: number, from: number, then: Chooser, bike = false): Route {
+  let i = 0
+  return new Route(network, legs[0], lane, from, (at, exits) => {
+    const next = legs[++i]
+    return next ? exits.find((e) => legKey(e) === legKey(next)) ?? null : then(at, exits)
+  }, bike)
+}
+
 interface Pending {
   leg: Leg
   lane: number
@@ -195,8 +249,11 @@ export class Route implements DrivePath {
   private network: RoadNetwork
   private choose: Chooser
   private bike: boolean
+  private laneFor?: (leg: Leg) => number | undefined
 
-  constructor(network: RoadNetwork, leg: Leg, lane: number, from: number, choose: Chooser, bike = false) {
+  /** `laneFor` can name the lane to take on a leg, when what comes much later matters. */
+  constructor(network: RoadNetwork, leg: Leg, lane: number, from: number, choose: Chooser, bike = false, laneFor?: (leg: Leg) => number | undefined) {
+    this.laneFor = laneFor
     this.network = network
     this.choose = choose
     this.bike = bike
@@ -292,7 +349,8 @@ export class Route implements DrivePath {
     }
     for (const walk of this.network.crosswalksOn(leg.link)) {
       const s = place(projectOn(points, walk.position[0], walk.position[2]).s)
-      if (s >= startS - 4) this.marks.push({ kind: 'walk', s, walk })
+      // The turn into this lane covers its first few meters, crosswalk included.
+      if (s >= startS - (startS ? Math.max(4, from) : 4)) this.marks.push({ kind: 'walk', s, walk })
     }
     if (leg.link.roundabout) this.rings.push([startS, legEnd])
 
@@ -305,8 +363,8 @@ export class Route implements DrivePath {
     // Choose one road further ahead, to be in the right lane for that turn.
     const after = this.choose(next, this.network.exits(next))
     const lanes = lanesOf(next)
-    const target = after?.side === 'left' ? 0 : after?.side === 'right' ? lanes.length - 1
-      : next.side === 'left' ? 0 : next.side === 'right' ? lanes.length - 1 : Math.min(lane, lanes.length - 1)
+    const target = this.laneFor?.(next) ?? (after?.side === 'left' ? 0 : after?.side === 'right' ? lanes.length - 1
+      : next.side === 'left' ? 0 : next.side === 'right' ? lanes.length - 1 : Math.min(lane, lanes.length - 1))
     const onward = this.lanePoints(next, target)
     const into = cutFor(this.network, leg, lengthOf(onward), next.bend)
     const tail = slice(points, from, to)

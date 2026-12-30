@@ -46,12 +46,18 @@ modes/TextbookDriverAI --DriveInput--> its own VehiclePhysics
 | `src/rules/InstructorFeedback.ts` | Stage 4 | Synthesized relay clicks and chimes, spoken tips, mascot unlock |
 | `src/modes/TextbookDriverAI.ts` | Stage 5 | Ghost instructor (`G`); drawn with `world/ghostModel.ts` |
 | `src/controls/PlannerPointer.ts` | Stage 6 | Planner mouse, touch and keys; mounted in place of the driving controls |
-| `src/modes/SketchPlanner.ts` | Stage 6 | Planner state: sketch, pins, preview, drive (`P`) |
+| `src/modes/SketchPlanner.ts` | Stage 6 | Planner state: sketch, pins, preview, drive; also the planning step of a lesson |
 | `src/modes/planPath.ts` | Stage 6 | Matches a sketch to lanes, builds the spline, judges pin placement |
 | `src/modes/PlanGrader.ts` | Stage 6 | Compares driving with the learner's pins |
 | `src/world/PlanOverlay.ts` | Stage 6 | Route ribbon and pin markers |
-| `src/ui/PlannerToolbar.ts` | Stage 6 | Plan Route button, pin chips and planner buttons |
-| `src/modes/` | Planned | Guided GPS, Exam GPS, Free Drive |
+| `src/ui/PlannerToolbar.ts` | Stage 6 | Sketch Route button (off by default), pin chips and planner buttons |
+| `src/modes/lessons.ts` | Stage 7 | The six tutorials as data: place, staged traffic, light, hazards, coaching |
+| `src/modes/TutorialCourse.ts` | Stage 7 | Mode 1: plan, start traffic, GO, coaching card; progress |
+| `src/modes/ExamRoute.ts` | Stage 7 | Mode 2: plans and follows the route, report card, replay paths |
+| `src/world/LessonMarkers.ts`, `Breadcrumbs.ts` | Stage 7 | Hazard rings and flag; route chevrons on the pavement |
+| `src/ui/ModeHub.ts` | Stage 7 | Mode switch and first-visit welcome card |
+| `src/ui/LessonPanel.ts` | Stage 7 | Lesson list, GO bar, coaching card, freeform sketch switch |
+| `src/ui/ExamBar.ts`, `ReportCardModal.ts`, `DashGps.ts` | Stage 7 | Directions and Finish & Grade; report card; dashboard GPS picture |
 | `src/ui/` | Stage 1 (partial) | Controls panel, debug HUD, rewind and demo buttons, city map (`CityMap.ts`), score toast (`ScoreToast.ts`) |
 
 ## City map
@@ -116,6 +122,19 @@ It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and
 - **Grading:** `PlanGrader` answers "did I do what I planned?" and never enters the Oregon average. `OregonRulesEngine` grades the same drive separately. Rewind restores both.
 - **Tests:** sketches across the baked map are pinned, driven by the ghost and graded by both graders.
 
+## Game modes
+`main.ts` holds the mode (`gameModeSelected` in, `gameModeChanged` out). Free Drive is the default. Anything else that has the screen (lesson, report card, replay) suspends the driving controls through `holdDriving`.
+
+**Tutorials (`P`).** A lesson is data in `lessons.ts`, so add one there.
+- Its traffic is staged: `TrafficManager.stage` and `PedestrianManager.stage` place exactly the listed road users, so Retry repeats the scene. Nobody else spawns until `unstage`, or until the time limit after "Drive This Scene".
+- It runs on its own signal clock, event bus and `OregonRulesEngine`, so practice never changes the learner's Oregon average.
+- `TextbookDriverAI.startLesson` drives the plan literally: it obeys lights and keeps its distance in its lane, but stops, yields and signals only where pinned. Stop, Yield and Check Bike Lane pins are gates that wait for GO.
+- The run ends before anyone could touch, so a lesson never shows a crash.
+- Passing needs the flag reached, no Yellow or Red, and no key pin left out. Lesson 6 unlocks after lessons 1 to 5. Progress is in `localStorage` under `bend-sim.course`.
+- The all-way stop (NE 4th & Olney) is the only one in the baked area and sits at its north edge, so its traffic comes from the south.
+
+**Instructor / Exam.** `planExam` searches the whole city's nav files for the shortest route through a stop sign, a flashing yellow left from 3rd Street, and the Reed Market & Bond roundabout. More than 25 m off the route, it replans what is left. Guided gives feedback as usual; Exam holds it until the report card. A pass needs the whole route, 80% or more, and no Red. "Watch Ghost Replay" is not a recording: the textbook driver takes the same stretch in live traffic, on its own clock.
+
 ## Planned systems
 - **HUD layers:** three event-driven layers totaling under 15% of the screen, clear of the center windshield.
 
@@ -125,6 +144,7 @@ It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and
 3. **Stage 3, Bend Starter Slice:** streamed tiles from Downtown to Pilot Butte and Reed Market, with nav data.
 4. **Stage 4, rules:** DMV scoring and audio feedback.
 5. **Stage 5, a living town:** traffic, cyclists, pedestrians, solid buildings and the Ghost Instructor.
-6. **Stage 6, modes:** the Sketch-to-Spline planner (done), then Guided and Exam GPS.
-7. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
-8. **Release:** GitHub Pages hosting with offline PWA support.
+6. **Stage 6:** the Sketch-to-Spline planner.
+7. **Stage 7, modes:** intersection tutorials, the guided route and exam with a report card, and the mode switch.
+8. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
+9. **Release:** GitHub Pages hosting with offline PWA support.

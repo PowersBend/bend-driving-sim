@@ -18,6 +18,8 @@ export const RULES: Record<ScoreRule, { name: string; citation: string }> = {
   // Yield signs at the entry; an appropriate signal at the exit.
   roundabout: { name: 'Roundabout', citation: 'ORS 811.260(16), 811.400(1)(b)' },
   flashingYellow: { name: 'Flashing yellow arrow', citation: 'ORS 811.260(13)' },
+  // Yield to riders in a bicycle lane, including when turning across it.
+  bikeLane: { name: 'Bike lane', citation: 'ORS 811.050' },
   // Stop, and stay stopped, for anyone crossing in your lane or the one beside it, painted crosswalk or not.
   crosswalk: { name: 'Pedestrian in crosswalk', citation: 'ORS 811.028' },
 }

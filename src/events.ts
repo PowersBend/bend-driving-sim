@@ -1,4 +1,6 @@
 import type { ControlMode } from './controls/types.ts'
+import type { ExamKind, ExamView, ReportCard } from './modes/ExamRoute.ts'
+import type { CourseView } from './modes/TutorialCourse.ts'
 import type { Gear, SignalState } from './physics/VehiclePhysics.ts'
 
 /** One-shot driver commands, shared by keys, paddles, touch and HUD buttons. */
@@ -42,7 +44,7 @@ export interface MapView {
 }
 
 export type ScoreTier = 'gold' | 'green' | 'yellow' | 'red'
-export type ScoreRule = 'turnSignal' | 'laneChange' | 'stopSign' | 'redLight' | 'roundabout' | 'flashingYellow' | 'crosswalk'
+export type ScoreRule = 'turnSignal' | 'laneChange' | 'stopSign' | 'redLight' | 'roundabout' | 'flashingYellow' | 'crosswalk' | 'bikeLane'
 
 /** One graded maneuver. */
 export interface ScoreEvent {
@@ -59,6 +61,9 @@ export interface ScoreEvent {
   /** Average of every score so far, this one included. */
   average: number
   count: number
+  /** Where the car was. */
+  x: number
+  z: number
 }
 
 export type TrafficDensity = 'off' | 'light' | 'rush'
@@ -68,7 +73,7 @@ export interface FeedbackSettings {
   voice: boolean
 }
 
-export type PinKind = 'signalLeft' | 'signalRight' | 'fullStop' | 'yield' | 'mirrors'
+export type PinKind = 'signalLeft' | 'signalRight' | 'fullStop' | 'yield' | 'mirrors' | 'bikeLane'
 
 /** An action the learner pinned to her planned route. */
 export interface PlanPin {
@@ -97,8 +102,8 @@ export interface MissingPin {
   z: number
 }
 
-/** 'driving' means her plan is on the road and being graded. */
-export type PlannerPhase = 'off' | 'planning' | 'preview' | 'driving'
+/** 'driving' means her plan is on the road and being graded. 'running' means a lesson is playing it out. */
+export type PlannerPhase = 'off' | 'planning' | 'preview' | 'running' | 'driving'
 
 export interface PlannerView {
   phase: PlannerPhase
@@ -109,6 +114,9 @@ export interface PlannerView {
   pins: readonly PlanPin[]
   missing: readonly MissingPin[]
   tip: string
+  /** The pins on offer, and whether this is a lesson rather than a free sketch. */
+  chips: readonly PinKind[]
+  lesson: boolean
 }
 
 export type PlannerCommand =
@@ -124,6 +132,18 @@ export interface PlanStep {
   title: string
   detail: string
 }
+
+/** What the learner is doing: lessons seen from above, the guided route or exam, or just driving. */
+export type GameMode = 'tutorials' | 'exam' | 'free'
+
+export type CourseCommand =
+  | { type: 'start'; id: number }
+  | { type: 'menu' | 'exit' | 'retry' | 'next' | 'startTraffic' | 'go' | 'pause' | 'driveIt' | 'sketch' }
+
+export type ExamCommand =
+  | { type: 'start'; kind: ExamKind }
+  | { type: 'replay'; index: number }
+  | { type: 'finish' | 'endReplay' | 'close' | 'again' }
 
 interface EventMap {
   action: Action
@@ -153,6 +173,17 @@ interface EventMap {
   plannerChanged: PlannerView
   plannerCommand: PlannerCommand
   planStep: PlanStep
+  gameModeSelected: GameMode
+  gameModeChanged: GameMode
+  courseChanged: CourseView
+  courseCommand: CourseCommand
+  /** The freeform sketch tool was switched on or off. */
+  freeformChanged: boolean
+  examChanged: ExamView
+  examCommand: ExamCommand
+  /** Directions for the guided route, read aloud but not shown as a toast. */
+  guide: string
+  reportReady: ReportCard
 }
 
 type Handler<K extends keyof EventMap> = (payload: EventMap[K]) => void
@@ -178,6 +209,15 @@ export class EventBus {
     plannerChanged: new Set(),
     plannerCommand: new Set(),
     planStep: new Set(),
+    gameModeSelected: new Set(),
+    gameModeChanged: new Set(),
+    courseChanged: new Set(),
+    courseCommand: new Set(),
+    freeformChanged: new Set(),
+    examChanged: new Set(),
+    examCommand: new Set(),
+    guide: new Set(),
+    reportReady: new Set(),
   }
 
   on<K extends keyof EventMap>(event: K, handler: Handler<K>): void {

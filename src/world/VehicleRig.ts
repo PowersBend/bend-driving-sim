@@ -35,6 +35,7 @@ export class VehicleRig {
   private leftSignals: THREE.MeshStandardMaterial[]
   private rightSignals: THREE.MeshStandardMaterial[]
   private mascot: THREE.Object3D | undefined
+  private gps: THREE.Mesh | undefined
   private steeringRatio: number
   private spin = new THREE.Quaternion()
   private steer = new THREE.Quaternion()
@@ -59,6 +60,7 @@ export class VehicleRig {
     }
 
     this.mascot = model.getObjectByName('Dash_Mascot')
+    this.gps = model.getObjectByName('Dash_GPS_Screen') as THREE.Mesh | undefined
     this.wheels = WHEELS.map(part)
     this.steeringWheel = part('Steering_Wheel')
     this.leftSignals = LEFT_SIGNALS.map(signal)
@@ -71,6 +73,11 @@ export class VehicleRig {
   /** Not every car has a mascot. */
   showMascot(): void {
     if (this.mascot) this.mascot.visible = true
+  }
+
+  /** Puts a picture on the dashboard GPS, if this car has one. */
+  showGps(picture: THREE.Texture): void {
+    if (this.gps) this.gps.material = new THREE.MeshBasicMaterial({ map: picture, toneMapped: false })
   }
 
   update(state: VehicleState, pose: GroundPose, signalLit: boolean): void {

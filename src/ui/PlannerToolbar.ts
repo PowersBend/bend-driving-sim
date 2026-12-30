@@ -6,6 +6,7 @@ const CHIPS: { kind: PinKind; icon: string; label: string; short: string }[] = [
   { kind: 'signalRight', icon: '↱', label: 'Signal Right', short: 'Right' },
   { kind: 'fullStop', icon: '⬣', label: 'Full Stop', short: 'Stop' },
   { kind: 'yield', icon: '▽', label: 'Yield', short: 'Yield' },
+  { kind: 'bikeLane', icon: '⚭', label: 'Check Bike Lane', short: 'Bikes' },
   { kind: 'mirrors', icon: '◉', label: 'Check Mirrors', short: 'Mirrors' },
 ]
 /** Pixels a press may move and still be a tap. */
@@ -23,17 +24,22 @@ export class PlannerToolbar {
   private clear: HTMLButtonElement
   private preview: HTMLButtonElement
   private drive: HTMLButtonElement
+  private lesson = false
 
   constructor(toolbar: HTMLElement, parent: HTMLElement, bus: EventBus) {
     this.bus = bus
     const phone = isPhone()
     this.open.type = 'button'
     this.open.className = 'hud-button'
-    this.open.textContent = phone ? 'Plan' : 'Plan Route / Tutorial'
-    this.open.title = 'Plan Route / Tutorial (P)'
+    this.open.textContent = phone ? 'Plan' : 'Sketch Route'
+    this.open.title = 'Sketch a route from above'
     this.open.addEventListener('click', () => {
       this.open.blur()
-      bus.emit('action', 'togglePlanner')
+      bus.emit('courseCommand', { type: 'sketch' })
+    })
+    this.open.hidden = true
+    bus.on('freeformChanged', (on) => {
+      this.open.hidden = !on
     })
     toolbar.append(this.open)
 
@@ -44,7 +50,7 @@ export class PlannerToolbar {
     this.tip.className = 'planner-tip'
     this.tip.setAttribute('role', 'status')
     this.clear = this.button('Clear', 'Erase the route and its pins', () => bus.emit('plannerCommand', { type: 'clear' }))
-    const close = this.button('✕', 'Close the planner (P)', () => bus.emit('action', 'togglePlanner'))
+    const close = this.button('✕', 'Close (P)', () => bus.emit('action', 'togglePlanner'))
     top.append(this.tip, this.clear, close)
 
     const bottom = document.createElement('div')
@@ -55,7 +61,10 @@ export class PlannerToolbar {
     buttons.className = 'planner-chips'
     this.remove = this.button('Remove Pin', 'Remove the selected pin (Delete)', () => bus.emit('plannerCommand', { type: 'remove' }))
     this.preview = this.button('Preview Ghost', 'Watch the ghost drive your plan', () => bus.emit('plannerCommand', { type: 'preview' }))
-    this.drive = this.button('Drive Plan', 'Drive this plan yourself', () => bus.emit('plannerCommand', { type: 'drive' }))
+    this.drive = this.button('Drive Plan', 'Drive this plan yourself', () => {
+      if (this.lesson) bus.emit('courseCommand', { type: 'startTraffic' })
+      else bus.emit('plannerCommand', { type: 'drive' })
+    })
     this.drive.classList.add('planner-go')
     buttons.append(this.remove, this.preview, this.drive)
     bottom.append(this.chipRow, buttons)
@@ -65,17 +74,24 @@ export class PlannerToolbar {
     bus.on('plannerChanged', (view) => {
       const planning = view.phase === 'planning' || view.phase === 'preview'
       this.root.hidden = !planning
-      parent.classList.toggle('planning', planning)
+      // A lesson playing out has its own bar, and wants the same room.
+      parent.classList.toggle('planning', planning || view.phase === 'running')
       this.open.setAttribute('aria-pressed', String(view.phase === 'driving'))
       if (planning) this.show(view)
     })
   }
 
-  private show({ phase, tip, hasRoute, armed, selected, pins }: PlannerView): void {
+  private show({ phase, tip, hasRoute, armed, selected, pins, chips, lesson }: PlannerView): void {
     if (this.tip.textContent !== tip) this.tip.textContent = tip
     this.tip.dataset.tier = pins.find((p) => p.id === selected)?.tier ?? ''
     const editing = phase === 'planning'
+    this.lesson = lesson
+    this.preview.hidden = lesson
+    this.drive.textContent = lesson ? 'Start Traffic' : 'Drive Plan'
+    this.drive.title = lesson ? 'Set everyone in motion' : 'Drive this plan yourself'
+    this.drive.setAttribute('aria-label', `${this.drive.textContent}: ${this.drive.title}`)
     for (const [kind, chip] of this.chips) {
+      chip.hidden = !chips.includes(kind)
       chip.setAttribute('aria-pressed', String(kind === armed))
       chip.disabled = !hasRoute || !editing
     }

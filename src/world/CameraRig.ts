@@ -136,20 +136,30 @@ export class CameraRig {
     this.updateFov()
   }
 
+  setView(view: CameraView): void {
+    if (view !== this.view) this.toggle()
+  }
+
   /** Keeps the chase camera at the chosen angle instead of returning behind the car. */
   toggleLookLock(): void {
     this.locked = !this.locked
   }
 
   /** Lifts the camera over a point, with `yaw` up the screen, higher if `span` meters of road need to fit. */
-  raise(x: number, y: number, z: number, yaw: number, span: number): void {
+  raise(x: number, y: number, z: number, yaw: number, span: number, highest = CRANE_MAX_HEIGHT): void {
     this.craneUp = true
     this.craneHome = { x, y, z }
     this.craneGoal = { x, z, yaw, pitch: CRANE_PITCH, distance: 0 }
-    this.craneGoal.distance = THREE.MathUtils.clamp((span + 22) / 0.85, CRANE_HEIGHT, CRANE_MAX_HEIGHT) / Math.sin(CRANE_PITCH)
+    this.craneGoal.distance = THREE.MathUtils.clamp((span + 22) / 0.85, CRANE_HEIGHT, highest) / Math.sin(CRANE_PITCH)
     // Tall, narrow screens see less road from side to side, so start a little higher.
     if (this.camera.aspect < 0.8) this.craneGoal.distance *= 1.35
     Object.assign(this.crane, this.craneGoal)
+  }
+
+  /** Slides the planning view along with something that moves. */
+  craneTo(x: number, z: number): void {
+    this.craneGoal.x = x
+    this.craneGoal.z = z
   }
 
   /** Swoops back down to the driving view. */
@@ -184,7 +194,9 @@ export class CameraRig {
   }
 
   craneZoom(factor: number): void {
-    this.craneGoal.distance = THREE.MathUtils.clamp(this.craneGoal.distance / factor, ...CRANE_DISTANCES)
+    // A view that began higher up may stay there, but goes no higher.
+    const { distance } = this.craneGoal
+    this.craneGoal.distance = THREE.MathUtils.clamp(distance / factor, CRANE_DISTANCES[0], Math.max(distance, CRANE_DISTANCES[1]))
   }
 
   resize(width: number, height: number): void {

@@ -41,6 +41,8 @@ const EXIT_LATE = 3
 const EXIT_EARLY = 28
 /** Where a driver stops: front bumper just behind the line. */
 export const BEHIND_LINE = 0.9
+/** From the middle of a crosswalk, for the bumper to wait clear of it. */
+export const BEHIND_WALK = 3
 
 export type Match = { ok: true; path: PlannedPath } | { ok: false; reason: string }
 
@@ -390,6 +392,9 @@ export function controlNear(path: PlannedPath, s: number, reach: number): Contro
   return best
 }
 
+/** The crosswalk a driver at `s` would be waiting behind. */
+export const walkAfter = (path: PlannedPath, s: number) => path.marks.find((m) => m.kind === 'walk' && m.s - s > 1.6 && m.s - s < 15)
+
 /** What a signal to one side at `s` would be for: the next turn, passing over slight bends the other way. */
 export const targetFor = (path: PlannedPath, side: 'left' | 'right', s: number): SignalTarget | null =>
   path.targets.find((t) => t.at >= s && (t.side === side || !t.optional)) ?? null
@@ -412,10 +417,17 @@ export function judgePin(path: PlannedPath, kind: PinKind, s: number, pins: read
       : { tier: 'green', label: 'Mirrors', note: 'A good habit anywhere. It helps most just before you signal or slow down.' }
   }
 
+  if (kind === 'bikeLane') {
+    const turn = path.targets.find((t) => t.kind === 'turn' && t.side === 'right' && t.at >= s - 1)
+    if (!turn) return { tier: 'yellow', label: 'Bike lane', note: 'This matters most just before a right turn, and there is none after this point.' }
+    return turn.at - s < 25 ? { tier: 'gold', label: 'Bike lane', note: 'Just before you turn across the bike lane. Riders there go first.' }
+      : { tier: 'green', label: feetText(turn.at - s), note: `${feetText(turn.at - s)} before your turn. Move it closer, so nobody rides up after you look.` }
+  }
+
   const near = controlNear(path, s, 60)
+  const walk = walkAfter(path, s)
   const gap = near ? near.s - s : 0
   if (kind === 'yield') {
-    const walk = path.marks.find((m) => m.kind === 'walk' && m.s - s > -1 && m.s - s < 15)
     if (near?.ref.control.type === 'give_way' && gap > -1.5 && gap < 60) {
       return gap < 20 ? { tier: 'gold', label: 'Yield', note: near.ref.control.roundabout ? 'Right at the entry. Cars already in the circle go first.' : 'Right where you need to look and be ready to stop.' }
         : { tier: 'green', label: feetText(gap), note: `${feetText(gap)} before the yield line. Move it closer.` }
@@ -426,6 +438,7 @@ export function judgePin(path: PlannedPath, kind: PinKind, s: number, pins: read
     return { tier: 'yellow', label: 'Yield', note: 'Nobody to yield to here. Try the entry line or a crosswalk.' }
   }
 
+  if (walk && (!near || Math.abs(gap) > 12)) return { tier: 'gold', label: 'Stop', note: 'Behind the crosswalk, where you can wait for people to clear.' }
   if (!near || Math.abs(gap) > 45) return { tier: 'yellow', label: 'Stop', note: 'There is no stop line here. Stopping in the road surprises drivers behind you.' }
   if (near.ref.control.type === 'give_way') return { tier: 'green', label: 'Stop', note: 'This is a yield, so stop only if someone is coming.' }
   const what = near.ref.plan ? 'on a red light' : 'at the stop sign'
