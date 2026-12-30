@@ -70,7 +70,11 @@ export interface NavApproach {
   /** Ground position for a sign post, just past the right edge of the road. */
   post: Point3
   /** Signals only. `signal` is 'none' when there is no left turn. */
-  leftTurn?: { dedicatedLane: boolean; laneSource: Source; signal: SignalHeadKind | 'none'; signalSource: Source }
+  leftTurn?: {
+    dedicatedLane: boolean; laneSource: Source; signal: SignalHeadKind | 'none'; signalSource: Source
+    /** Only for a turn mapped with two or more lanes: the path of each through the junction, inside lane first. */
+    guides?: Point3[][]
+  }
   /** Signals only: suggested overhead positions on the far side, one per lane. */
   heads?: { kind: SignalHeadKind; position: Point3 }[]
 }

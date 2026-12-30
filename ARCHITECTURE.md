@@ -51,7 +51,7 @@ modes/TextbookDriverAI --DriveInput--> its own VehiclePhysics
 | `src/rules/OregonRulesEngine.ts` | Stage 4 | Follows the car through junctions, roundabouts and lanes, and emits `score` |
 | `src/rules/rules.ts` | Stage 4 | Tier thresholds and ORS citations |
 | `src/rules/RoadContext.ts` | Stage 4 | Nav data near the car, indexed for the rules |
-| `src/rules/InstructorFeedback.ts` | Stage 4 | Synthesized relay clicks and chimes, spoken tips, mascot unlock |
+| `src/rules/InstructorFeedback.ts` | Stage 4 | Synthesized relay clicks and chimes, mascot unlock. Nothing is ever spoken |
 | `src/modes/TextbookDriverAI.ts` | Stage 5 | Ghost instructor (`G`); drawn with `world/ghostModel.ts` |
 | `src/controls/PlannerPointer.ts` | Stage 6 | Planner mouse, touch and keys; mounted in place of the driving controls |
 | `src/modes/SketchPlanner.ts` | Stage 6 | Planner state: sketch, pins, preview, drive; also the planning step of a lesson |
@@ -61,11 +61,15 @@ modes/TextbookDriverAI --DriveInput--> its own VehiclePhysics
 | `src/ui/PlannerToolbar.ts` | Stage 6 | Sketch Route button (off by default), pin chips and planner buttons |
 | `src/modes/lessons.ts` | Stage 7 | The six tutorials as data: place, staged traffic, light, hazards, coaching |
 | `src/modes/TutorialCourse.ts` | Stage 7 | Mode 1: plan, start traffic, GO, coaching card; progress |
-| `src/modes/ExamRoute.ts` | Stage 7 | Mode 2: plans and follows the route, report card, replay paths |
+| `src/modes/missions.ts` | Stage 9 | The four guided drives and the Road Test as data: start, goals, first light, people to send |
+| `src/modes/ExamRoute.ts` | Stage 7 | Mode 2: plans and follows a mission's route, report card, replay paths |
+| `src/modes/CoPilot.ts` | Stage 9 | Works out the cue for the next junction and what to highlight; holds the two training switches |
+| `src/world/SightlineOverlay.ts` | Stage 9 | Draws the blinker zone, rings on who to yield to, and dual-left guide arcs |
+| `src/ui/CoPilotBanner.ts` | Stage 9 | The one-line cue at the top of the windshield |
 | `src/world/LessonMarkers.ts`, `Breadcrumbs.ts` | Stage 7 | Hazard rings and flag; route chevrons on the pavement |
 | `src/ui/ModeHub.ts` | Stage 7 | Mode switch and first-visit welcome card |
 | `src/ui/LessonPanel.ts` | Stage 7 | Lesson list, GO bar, coaching card, freeform sketch switch |
-| `src/ui/ExamBar.ts`, `ReportCardModal.ts`, `DashGps.ts` | Stage 7 | Directions and Finish & Grade; report card; dashboard GPS picture |
+| `src/ui/ExamBar.ts`, `ReportCardModal.ts`, `DashGps.ts` | Stage 7 | Mission menu, directions and Finish & Grade; report card; dashboard GPS picture |
 | `src/ui/` | Stage 1 (partial) | Controls panel, debug HUD, rewind and demo buttons, city map (`CityMap.ts`), score toast (`ScoreToast.ts`) |
 
 ## City map
@@ -104,7 +108,7 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - **Building outlines:** the walls as drawn, simplified. Open canopies (`building=roof`) are left out, so they can be driven under.
 - **Guesses:** OpenStreetMap often omits lane counts, speed limits and turn lanes. Filled-in values have a source of `inferred`, and scoring must not penalize a driver on those alone. Flashing yellow arrows are inferred unless an override confirms them.
 - **Overrides:** `ROUNDABOUT_OVERRIDES` and `STREET_OVERRIDES` correct the map, with a source of `override`. Reed Market & Bond has two lanes. 3rd Street has two through lanes each way, a center left-turn lane and flashing yellow arrows, confirmed by a local driver.
-- **Elevation:** town is flat. Pilot Butte uses real elevations, and overpasses rise 6 m. Height tilts the car and camera but does not affect handling yet.
+- **Elevation:** town is flat. Pilot Butte uses real elevations, and overpasses rise 6 m. On hills, `TileStreamer.heightAt` reads the drawn pavement, which lies above the draped ground. Height tilts the car and camera but does not affect handling yet.
 - **Horizon:** traced from real elevations, so peaks sit on their true bearings. Heights are exaggerated 1.8x.
 - **License:** the on-screen "© OpenStreetMap contributors" credit is required.
 
@@ -112,11 +116,17 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - `main.ts` calls `rules.step` once per physics step, so `rewind` restores both together and takes back scores from the rewound seconds. Signals run on the same clock.
 - **Signals:** 90-130 ft is Gold, 50-200 ft is Green, and any other matching signal is Yellow. No signal, or one that starts mid-turn, is Red. The law asks for at least 100 ft, so the coach says so below that. If the last turn left under 90 ft of road, the thresholds scale to the room there was.
 - **Stops:** judged from 6 m before the line to 3 m past it. Any roll under 5 mph is Yellow. Turning on red after a stop is legal (ORS 811.360): right, or left onto a one-way street.
+- **Dual left turns (ORS 811.340(1), 811.370):** where the map has several left-turn lanes side by side, the car's outline is followed through the turn. Staying in its lane is Gold, drifting over the dashed line is Yellow, and cutting into the next lane is Red. Only NE 15th & Highway 20 has one so far. `Route` follows the same mapped guide.
 - **Approach memory:** a stop behind the line, or a signal still on within 15 m of the junction, counts until that junction is behind the car, even if the driver pauses again or the signal clicks off. Signaling the other way, canceling farther back, or not yielding is still marked down.
 - **Not graded:** turns into driveways and parking lots, and lane changes on roads whose lanes are inferred. Inferred signals and arrows never score Red.
 - **Yielding:** `TrafficManager` is the `TrafficQuery` and `PedestrianManager` the `PedestrianQuery` passed to `OregonRulesEngine`. Without them, flashing yellow turns and crosswalks are not graded, and roundabouts are graded on the exit signal only.
 - **Crosswalks (ORS 811.028):** someone counts when in the car's lane or the one beside it, or within 6 ft when turning at a pedestrian signal. The far side of a safety island does not count. Someone who steps out too late to stop for is not graded.
 - **Tests:** `npm test`. They drive a synthetic crossroads and the baked Reed Market & Bond roundabout.
+
+## Co-Pilot
+- `CoPilot` looks along whatever path is being followed (mission, lesson or route) and emits one `cueChanged` line about 150 to 200 ft before a junction. It reads `TrafficManager` and `PedestrianManager` for who has priority, so the cue and the score cannot disagree about who goes first.
+- **Co-Pilot Cues** and **Sightline Highlights** are switches in the Controls panel, on by default and saved under `bend-sim.training`. The Road Test turns both off and locks them.
+- All coaching is on screen. The only sounds are relay clicks and chimes.
 
 ## Smart Bubble
 - Cars and cyclists live within 350 m of the player, pedestrians within about 170 m. All are instanced and step at 60 Hz, on the signal clock.
@@ -154,7 +164,11 @@ It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and
 - Lessons start about 38 m before their line, with the flag about 25 m past the exit. After changing `back` or `length`, copy the new `start` from `sceneFor`; a test compares them.
 - The camera plans from the closest view that centers the car, junction and flag. Hazards only decide which side it looks from (`craneFit.ts`). It follows at 30 m while the car moves, and backs off while it waits for GO, so the gap can be judged.
 
-**Instructor / Exam.** `planExam` searches the whole city's nav files for the shortest route through a stop sign, a flashing yellow left from 3rd Street, and the Reed Market & Bond roundabout. More than 25 m off the route, it replans what is left. Guided gives feedback as usual; Exam holds it until the report card. A pass needs the whole route, 80% or more, and no Red. "Watch Ghost Replay" is not a recording: the textbook driver takes the same stretch in live traffic, on its own clock.
+**Guided Drives & Road Test.** Each mission in `missions.ts` is a start and a list of goals (turn, pass, enter or leave a roundabout). `planExam` finds the shortest route through them in order, over the whole city's nav files. More than 25 m off the route, it replans the goals that are left.
+- `firstLight` starts the signal clock so that the first light has just turned red, or flashing yellow, as the car arrives. `extras` send one walker or cyclist at the right moment.
+- Guided drives give feedback as usual. The Road Test holds it until the report card. A pass needs the whole route, 80% or more, and no Red.
+- Times on the cards are the textbook driver's, with room for a learner on the Road Test. A test drives all five in traffic and expects no misses.
+- "Watch Ghost Replay" is not a recording: the textbook driver takes the same stretch in live traffic, on its own clock.
 
 ## Lighting
 Filmic (ACES) tone mapping with soft shadows. `environment.ts` paints one sky, with rooftops and pines, that shiny materials reflect; it does not reflect live buildings. Lamps, overlays and the painted sky set `toneMapped: false` to keep their exact colors.
@@ -180,5 +194,6 @@ Filmic (ACES) tone mapping with soft shadows. `environment.ts` paints one sky, w
    **Stage 8A, beta:** click-the-car drawing, closer lessons in plain English, one-piece tail lamps, offline app and GitHub Pages.
    **Stage 8B:** grass, trees, sidewalk and lot contrast, and building textures.
    **Stage 8C:** downtown building variety, storefronts and awnings, sidewalk borders, and weathered lots.
-8. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
-9. **Release:** after the beta.
+8. **Stage 9, driving mentor:** five short missions, silent Co-Pilot cues, sightline highlights, dual-left lane discipline and firmer brakes.
+9. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
+10. **Release:** after the beta.

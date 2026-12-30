@@ -1,5 +1,5 @@
 import type { ControlMode } from './controls/types.ts'
-import type { ExamKind, ExamView, ReportCard } from './modes/ExamRoute.ts'
+import type { ExamView, ReportCard } from './modes/ExamRoute.ts'
 import type { CourseView } from './modes/TutorialCourse.ts'
 import type { Gear, SignalState } from './physics/VehiclePhysics.ts'
 
@@ -44,7 +44,7 @@ export interface MapView {
 }
 
 export type ScoreTier = 'gold' | 'green' | 'yellow' | 'red'
-export type ScoreRule = 'turnSignal' | 'laneChange' | 'stopSign' | 'redLight' | 'roundabout' | 'flashingYellow' | 'crosswalk' | 'bikeLane'
+export type ScoreRule = 'turnSignal' | 'laneChange' | 'stopSign' | 'redLight' | 'roundabout' | 'flashingYellow' | 'crosswalk' | 'bikeLane' | 'turnLane'
 
 /** One graded maneuver. */
 export interface ScoreEvent {
@@ -52,7 +52,7 @@ export interface ScoreEvent {
   tier: ScoreTier
   percent: number
   title: string
-  /** A calm coaching line, written to be read aloud. */
+  /** A calm coaching line. */
   message: string
   /** The Oregon law behind the rule. */
   citation: string
@@ -70,7 +70,23 @@ export type TrafficDensity = 'off' | 'light' | 'rush'
 
 export interface FeedbackSettings {
   sound: boolean
-  voice: boolean
+}
+
+/** The silent training aids. */
+export type TrainingKey = 'cues' | 'sightlines'
+export interface TrainingSettings {
+  cues: boolean
+  sightlines: boolean
+  /** Both are off and stay off, for the Road Test. */
+  locked: boolean
+}
+
+/** What to do next, before it is time to do it. */
+export interface Cue {
+  /** 'yield' when someone else goes first right now. */
+  tone: 'plan' | 'yield'
+  title: string
+  text: string
 }
 
 export type PinKind = 'signalLeft' | 'signalRight' | 'fullStop' | 'yield' | 'mirrors' | 'bikeLane'
@@ -141,7 +157,7 @@ export type CourseCommand =
   | { type: 'menu' | 'exit' | 'retry' | 'next' | 'startTraffic' | 'go' | 'pause' | 'driveIt' | 'sketch' }
 
 export type ExamCommand =
-  | { type: 'start'; kind: ExamKind }
+  | { type: 'start'; id: number }
   | { type: 'replay'; index: number }
   | { type: 'finish' | 'endReplay' | 'close' | 'again' }
 
@@ -157,9 +173,12 @@ export interface EventMap {
   score: ScoreEvent
   /** Rewinding took back scores from the rewound seconds. */
   scoresRewound: { removed: number; average: number; count: number }
-  /** The driver switched sound or voice on or off. */
+  /** The driver switched the sound on or off. */
   feedbackToggled: keyof FeedbackSettings
   feedbackChanged: FeedbackSettings
+  trainingToggled: TrainingKey
+  trainingChanged: TrainingSettings
+  cueChanged: Cue | null
   mascotUnlocked: void
   /** The car touched a building, this fast into the wall (m/s). */
   bumped: number
@@ -168,7 +187,7 @@ export interface EventMap {
   densityChanged: TrafficDensity
   /** The ghost instructor started or finished a demonstration. */
   demoChanged: boolean
-  /** A line from the ghost instructor, shown and read aloud. */
+  /** A line from the ghost instructor, shown on screen. */
   coach: string
   plannerChanged: PlannerView
   plannerCommand: PlannerCommand
@@ -181,8 +200,6 @@ export interface EventMap {
   freeformChanged: boolean
   examChanged: ExamView
   examCommand: ExamCommand
-  /** Directions for the guided route, read aloud but not shown as a toast. */
-  guide: string
   reportReady: ReportCard
 }
 
@@ -200,6 +217,9 @@ export class EventBus {
     scoresRewound: new Set(),
     feedbackToggled: new Set(),
     feedbackChanged: new Set(),
+    trainingToggled: new Set(),
+    trainingChanged: new Set(),
+    cueChanged: new Set(),
     mascotUnlocked: new Set(),
     bumped: new Set(),
     densitySelected: new Set(),
@@ -216,7 +236,6 @@ export class EventBus {
     freeformChanged: new Set(),
     examChanged: new Set(),
     examCommand: new Set(),
-    guide: new Set(),
     reportReady: new Set(),
   }
 

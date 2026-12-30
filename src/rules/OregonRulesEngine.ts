@@ -4,7 +4,7 @@ import { PHYSICS_DT, REWIND_SECONDS, type SignalState } from '../physics/Vehicle
 import type { NavApproach, NavCrosswalk, TileNav } from '../world/navTypes.ts'
 import { leftLight, throughLight, type LeftLight, type Light } from '../world/signalPhases.ts'
 import { ahead, angle, linedUp, RoadContext, type ApproachLine, type Ring, type ZoneLine } from './RoadContext.ts'
-import { FEET, GOLD_HOLD, gradeExit, gradeSignal, gradeStop, GREEN_HOLD, RULES, STOPPED, TIER_PERCENT } from './rules.ts'
+import { FEET, GOLD_HOLD, gradeExit, gradeSignal, gradeStop, gradeTurnLane, GREEN_HOLD, RULES, STOPPED, TIER_PERCENT } from './rules.ts'
 
 /** What the rules need to know about the car. VehicleState satisfies it. */
 export interface DriverSample {
@@ -124,6 +124,11 @@ const freshState = () => ({
   /** Where the car last slowed to let a cyclist go by on the right. */
   riderOdo: -Infinity,
 
+  /** A dual left turn under way: the lane it began in, and the least room to the line beside it. */
+  dual: null as ApproachLine | null,
+  dualLane: 0,
+  dualClear: Infinity,
+
   ring: null as Ring | null,
   ringStage: 'entering' as 'entering' | 'inside' | 'leaving',
   ringOdo: 0,
@@ -230,6 +235,7 @@ export class OregonRulesEngine {
     if (s.crossing) this.trackTurn(car)
     if (++this.steps % SLOW_STEPS === 0) {
       if (s.ring) this.trackRing(s.ring, car)
+      if (s.dual) this.trackDual(s.dual, car)
       this.trackLane(car)
     }
     s.frontX = x
@@ -358,6 +364,11 @@ export class OregonRulesEngine {
     }
     s.light = line
     s.yielded ||= s.waitedLeft
+    const guides = line.approach.leftTurn?.guides
+    if (!guides || guides.length < 2) return
+    s.dual = line
+    s.dualLane = -1
+    s.dualClear = Infinity
   }
 
   private scoreLight(line: ApproachLine, side: SignalState, exitOneWay: boolean | null): void {
@@ -614,6 +625,31 @@ export class OregonRulesEngine {
       else if (tier === 'green') this.score('roundabout', tier, 'Late exit signal', 'Good exit. Signal right as you pass the exit before yours.')
       else this.score('roundabout', tier, 'No exit signal', 'Tip: Signal right just before exiting a Bend roundabout.')
     }
+  }
+
+  // -- dual left turns
+
+  /** Follows the car through a left turn made from two or more lanes, each with its own path. */
+  private trackDual(line: ApproachLine, car: DriverSample): void {
+    const s = this.state
+    const paths = line.approach.leftTurn!.guides!.map((g) => this.road.offPath(g, car.x, car.z))
+    if (s.dualLane < 0) s.dualLane = paths.reduce((best, p, i) => (p.gap < paths[best].gap ? i : best), 0)
+    const own = paths[s.dualLane]
+    const other = paths.reduce((least, p, i) => (i === s.dualLane ? least : Math.min(least, p.gap)), Infinity)
+    // Not taking this turn after all.
+    if (Math.min(own.gap, other) > 5) {
+      s.dual = null
+      return
+    }
+    // The line runs midway between the two paths.
+    s.dualClear = Math.min(s.dualClear, (other - own.gap) / 2)
+    if (own.past < -1) return
+    s.dual = null
+    const tier = gradeTurnLane(s.dualClear)
+    const lane = s.dualLane === 0 ? 'inside' : 'outside'
+    if (tier === 'gold') this.score('turnLane', tier, 'Held your turning lane', `You stayed in the ${lane} lane all the way through the dual left. Oregon Gold!`)
+    else if (tier === 'yellow') this.score('turnLane', tier, 'Drifted onto the dashed line', `Tip: In a dual left, look where your lane comes out and follow the dashed line. ${lane === 'inside' ? 'Inside' : 'Outside'} lane in, ${lane} lane out.`)
+    else this.score('turnLane', tier, 'Cut across the dual left', 'Tip: The car beside you is turning too. Finish in the lane you started in, then change lanes with a signal.')
   }
 
   // -- lane changes

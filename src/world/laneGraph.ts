@@ -363,15 +363,23 @@ export class Route implements DrivePath {
     // Choose one road further ahead, to be in the right lane for that turn.
     const after = this.choose(next, this.network.exits(next))
     const lanes = lanesOf(next)
-    const target = this.laneFor?.(next) ?? (after?.side === 'left' ? 0 : after?.side === 'right' ? lanes.length - 1
+    const dual = next.side === 'left' ? this.dualLane(startS, legEnd, lineS) : null
+    const target = dual?.lane ?? this.laneFor?.(next) ?? (after?.side === 'left' ? 0 : after?.side === 'right' ? lanes.length - 1
       : next.side === 'left' ? 0 : next.side === 'right' ? lanes.length - 1 : Math.min(lane, lanes.length - 1))
     const onward = this.lanePoints(next, target)
     const into = cutFor(this.network, leg, lengthOf(onward), next.bend)
     const tail = slice(points, from, to)
     const head = slice(onward, into, lengthOf(onward))
     // Headings come from the lane up to here, since a turn may leave only a single point of it.
-    this.append(connector(tail[tail.length - 1], head[0], endHeading(slice(points, 0, Math.max(to, 1))), startHeading(head)), speed)
-    this.pending = { leg: next, lane: target, from: into, next: after }
+    if (dual) {
+      this.dropAfter(dual.from)
+      this.append(dual.points, speed)
+      const end = dual.points[dual.points.length - 1]
+      this.pending = { leg: next, lane: target, from: projectOn(onward, end[0], end[2]).s + 0.5, next: after }
+    } else {
+      this.append(connector(tail[tail.length - 1], head[0], endHeading(slice(points, 0, Math.max(to, 1))), startHeading(head)), speed)
+      this.pending = { leg: next, lane: target, from: into, next: after }
+    }
 
     if (leg.link.roundabout && !next.link.roundabout) {
       this.marks.push({ kind: 'turn', s: legEnd, end: this.end + 4, lead: RING_EXIT_LEAD, side: 'right', begin: legEnd, room: Infinity, slight: false })
@@ -388,6 +396,28 @@ export class Route implements DrivePath {
       })
     }
     this.marks.sort((a, b) => a.s - b.s)
+  }
+
+  /** Where a left turn is made from several lanes at once, the mapped path for the lane this route is in. */
+  private dualLane(startS: number, legEnd: number, lineS: number): { from: number; lane: number; points: readonly Point3[] } | null {
+    if (this.bike) return null
+    // On a divided road the light was at the leg before this one.
+    const light = this.marks.find((m) => m.kind === 'control' && !!m.ref.approach.leftTurn?.guides
+      && (m.s === lineS || (m.s < startS && m.s > legEnd - SAME_JUNCTION)))
+    if (light?.kind !== 'control' || light.s < this.at[0]) return null
+    const at = { x: 0, y: 0, z: 0, heading: 0 }
+    this.sample(light.s, at)
+    const guides = light.ref.approach.leftTurn!.guides!
+    const away = guides.map(([[x, , z]]) => Math.hypot(x - at.x, z - at.z))
+    const lane = away.indexOf(Math.min(...away))
+    return away[lane] > 2 ? null : { from: light.s, lane, points: guides[lane] }
+  }
+
+  /** Takes back the path beyond `s`, to lay a better one. */
+  private dropAfter(s: number): void {
+    let keep = this.at.length
+    while (keep > 1 && this.at[keep - 1] > s - 0.5) keep--
+    for (const list of [this.x, this.y, this.z, this.at, this.limit]) list.length = keep
   }
 
   /** Adds points, filled in to an even spacing, with a speed limit at each. */

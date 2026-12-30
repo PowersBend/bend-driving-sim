@@ -1,13 +1,7 @@
 import type { EventBus, FeedbackSettings, ScoreTier } from '../events.ts'
 
-/** A new key, so a "voice on" saved while that was the default does not carry over. */
 const SETTINGS_KEY = 'bend-sim.feedback.v2'
 const OLD_SETTINGS_KEY = 'bend-sim.feedback'
-const VOICE_VOLUME = 0.45
-/** Names that devices give their better voices, best first. */
-const NATURAL_VOICES = [/natural|neural/i, /premium|enhanced/i, /google us english|samantha/i]
-/** Older tips are dropped rather than read out long after the moment. */
-const MAX_WAITING = 2
 
 /** Notes as [frequency in Hz, start in seconds]. Every chime is gentle; Red falls instead of buzzing. */
 const CHIMES: Record<ScoreTier, { notes: [number, number][]; type: OscillatorType; length: number }> = {
@@ -17,7 +11,7 @@ const CHIMES: Record<ScoreTier, { notes: [number, number][]; type: OscillatorTyp
   red: { notes: [[392, 0], [293.7, 0.2]], type: 'triangle', length: 0.5 },
 }
 
-/** The instructor's voice, score chimes and blinker relay. Everything is synthesized; there are no audio files. */
+/** Score chimes, bumps and the blinker relay. Coaching is always written, never spoken. Everything is synthesized; there are no audio files. */
 export class InstructorFeedback {
   private bus: EventBus
   private settings: FeedbackSettings
@@ -25,14 +19,11 @@ export class InstructorFeedback {
   private output: GainNode | null = null
   private click: AudioBuffer | null = null
   private lit = false
-  private waiting = 0
 
   constructor(bus: EventBus) {
     this.bus = bus
     const sound = load<Partial<FeedbackSettings>>(OLD_SETTINGS_KEY)?.sound ?? true
-    this.settings = { sound, voice: false, ...load<Partial<FeedbackSettings>>(SETTINGS_KEY) }
-    // Browsers fill the voice list in the background, so ask early.
-    if ('speechSynthesis' in window) speechSynthesis.getVoices()
+    this.settings = { sound: load<Partial<FeedbackSettings>>(SETTINGS_KEY)?.sound ?? sound }
     // Browsers keep audio off until the driver touches the page.
     window.addEventListener('pointerdown', this.unlock)
     window.addEventListener('keydown', this.unlock)
@@ -44,10 +35,8 @@ export class InstructorFeedback {
     // An exam gives nothing away until the end.
     let quiet = false
     bus.on('examChanged', ({ phase, kind }) => {
-      if (phase === 'off' || phase === 'report') this.hush()
       quiet = phase === 'driving' && kind === 'exam'
     })
-    bus.on('guide', (line) => this.say(line))
     // The dashboard mascot takes a perfect lesson or a perfect report card, and is earned again each session.
     let mascot = false
     const perfect = () => {
@@ -63,27 +52,17 @@ export class InstructorFeedback {
     bus.on('courseChanged', ({ phase, card }) => {
       if (phase === 'card' && card && course !== 'card') {
         this.chime(card.passed ? 'gold' : 'yellow')
-        this.say(`${card.title} ${card.timing}`)
       }
       course = phase
       if (card?.gold) perfect()
     })
-    bus.on('score', ({ tier, message }) => {
-      if (!quiet) {
-        this.chime(tier)
-        this.say(message)
-      }
+    bus.on('score', ({ tier }) => {
+      if (!quiet) this.chime(tier)
     })
-    bus.on('scoresRewound', () => this.hush())
     bus.on('bumped', (speed) => this.thud(speed))
-    bus.on('coach', (line) => this.say(line))
-    bus.on('demoChanged', (active) => {
-      if (!active) this.hush()
-    })
     bus.on('feedbackToggled', (key) => {
       this.settings = { ...this.settings, [key]: !this.settings[key] }
       save(SETTINGS_KEY, this.settings)
-      if (key === 'voice' && !this.settings.voice) this.hush()
       bus.emit('feedbackChanged', this.settings)
     })
   }
@@ -167,37 +146,6 @@ export class InstructorFeedback {
     return this.settings.sound && this.audio?.state === 'running'
   }
 
-  private say(text: string): void {
-    if (!this.settings.voice || !('speechSynthesis' in window)) return
-    if (this.waiting >= MAX_WAITING) this.hush()
-    const line = new SpeechSynthesisUtterance(text)
-    line.lang = 'en-US'
-    const voice = naturalVoice()
-    if (voice) line.voice = voice
-    line.volume = VOICE_VOLUME
-    this.waiting++
-    line.onend = line.onerror = () => {
-      this.waiting = Math.max(0, this.waiting - 1)
-    }
-    speechSynthesis.speak(line)
-  }
-
-  private hush(): void {
-    this.waiting = 0
-    if ('speechSynthesis' in window) speechSynthesis.cancel()
-  }
-}
-
-/** The most natural English voice on this device, or null to leave the choice to the browser. */
-function naturalVoice(): SpeechSynthesisVoice | null {
-  const english = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en'))
-  // American voices first among equals.
-  english.sort((a, b) => Number(b.lang === 'en-US') - Number(a.lang === 'en-US'))
-  for (const pattern of NATURAL_VOICES) {
-    const found = english.find((v) => pattern.test(v.name))
-    if (found) return found
-  }
-  return null
 }
 
 /** A few milliseconds of fading noise, reused for every click. */

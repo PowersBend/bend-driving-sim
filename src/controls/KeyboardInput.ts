@@ -1,4 +1,4 @@
-import { rampPedal, type DriveInput, type InputSource } from './types.ts'
+import { BRAKE_RATE, rampPedal, type DriveInput, type InputSource } from './types.ts'
 
 const KEYS = {
   left: ['KeyA', 'ArrowLeft'],
@@ -21,7 +21,7 @@ export class KeyboardInput implements InputSource {
 
   update(dt: number, out: DriveInput): void {
     this.throttle = rampPedal(this.throttle, this.isHeld(KEYS.throttle), dt)
-    this.brake = rampPedal(this.brake, this.isHeld(KEYS.brake), dt)
+    this.brake = rampPedal(this.brake, this.isHeld(KEYS.brake), dt, BRAKE_RATE)
     out.steer = Number(this.isHeld(KEYS.right)) - Number(this.isHeld(KEYS.left))
     out.throttle = this.throttle
     out.brake = this.brake

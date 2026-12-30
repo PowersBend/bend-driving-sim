@@ -4,7 +4,7 @@ import { isPhone } from './isPhone.ts'
 
 const MODES: { mode: GameMode; title: string; label: string; short: string; about: string }[] = [
   { mode: 'tutorials', title: 'Mode 1: Intersection Tutorials', label: 'Tutorials', short: 'Learn', about: 'Plan six real Bend intersections from above' },
-  { mode: 'exam', title: 'Mode 2: Driving Instructor / Exam', label: 'Instructor', short: 'Exam', about: 'A guided route with an Oregon report card' },
+  { mode: 'exam', title: 'Mode 2: Guided Drives & Road Test', label: 'Missions', short: 'Missions', about: 'Five short Bend drives, ending in the DMV Road Test' },
   { mode: 'free', title: 'Mode 3: Free Drive', label: 'Free Drive', short: 'Drive', about: 'Go anywhere in Bend' },
 ]
 const SEEN_KEY = 'bend-sim.welcomed'

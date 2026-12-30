@@ -9,7 +9,7 @@ interface Card {
   badge: string
   title: string
   detail: string
-  /** The coaching line, also spoken when the voice is on. */
+  /** The coaching line. */
   tip?: string
   /** Graded against the learner's plan, not the law. */
   plan?: boolean

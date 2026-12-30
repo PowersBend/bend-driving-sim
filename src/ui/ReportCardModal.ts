@@ -22,20 +22,21 @@ export class ReportCardModal {
     })
   }
 
-  private fill({ kind, complete, average, tier, passed, categories, misses }: ReportCard): void {
+  private fill({ kind, mission, complete, average, tier, passed, categories, misses }: ReportCard): void {
     const { sheet, bus } = this
     sheet.replaceChildren()
     sheet.dataset.tier = tier ?? ''
     const top = el('div', 'report-top')
     const heading = el('div')
-    heading.append(el('p', 'sheet-kicker', kind === 'exam' ? 'Practice exam' : 'Guided drive'), el('h2', '', 'Oregon DMV Report Card'))
+    heading.append(el('p', 'sheet-kicker', mission), el('h2', '', 'Oregon DMV Report Card'))
     const score = el('div', 'report-score')
     score.append(el('strong', '', average === null ? '–' : `${Math.round(average)}%`), el('span', '', tier ? TIER_NAMES[tier] : 'Not graded'))
     top.append(heading, score)
     const verdict = average === null ? 'Nothing to grade yet. Drive a little further next time.'
-      : passed ? 'That would be a pass. Beautiful driving!'
+      : passed ? (kind === 'exam' ? 'That would be a pass. Beautiful driving!' : 'Mission complete. Beautiful driving!')
         : !complete ? 'You finished early, so this covers only what you drove.'
-          : 'Not a pass this time. Watch the replays below, then try again.'
+          : kind === 'guided' ? 'Mission finished. Watch the replays below to polish these.'
+            : 'Not a pass this time. Watch the replays below, then try again.'
     sheet.append(top, el('p', 'sheet-lead', verdict))
 
     const table = el('ul', 'grade-list')
@@ -65,7 +66,7 @@ export class ReportCardModal {
       sheet.append(list)
     }
     const buttons = el('div', 'sheet-row')
-    const again = button('hud-button planner-go', 'Drive It Again', '', () => bus.emit('examCommand', { type: 'again' }))
+    const again = button('hud-button planner-go', 'Choose a Mission', '', () => bus.emit('examCommand', { type: 'again' }))
     buttons.append(again, button('hud-button', 'Free Drive', '', () => bus.emit('examCommand', { type: 'close' })))
     sheet.append(buttons, el('p', 'report-fine', 'For practice only. This is not an official Oregon DMV score.'))
     sheet.scrollTop = 0

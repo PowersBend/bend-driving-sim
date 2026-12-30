@@ -1,5 +1,5 @@
 import type { Action, EventBus } from '../events.ts'
-import { rampPedal, type DriveInput, type InputSource } from './types.ts'
+import { BRAKE_RATE, rampPedal, type DriveInput, type InputSource } from './types.ts'
 
 type Hold = 'left' | 'right' | 'throttle' | 'brake'
 
@@ -36,7 +36,7 @@ export class TouchInput implements InputSource {
 
   update(dt: number, out: DriveInput): void {
     this.throttle = rampPedal(this.throttle, this.held.throttle, dt)
-    this.brake = rampPedal(this.brake, this.held.brake, dt)
+    this.brake = rampPedal(this.brake, this.held.brake, dt, BRAKE_RATE)
     out.steer = Number(this.held.right) - Number(this.held.left)
     out.throttle = this.throttle
     out.brake = this.brake

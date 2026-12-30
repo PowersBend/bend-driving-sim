@@ -89,6 +89,8 @@ const ARRIVAL: Record<Movement, number> = { cross: 3.5, enterRoundabout: 2.6, tu
 /** Drivers at an all-way stop wave past someone who sits there this long. */
 const PATIENCE = 9
 const LESSON_PATIENCE = 25
+/** Seconds away at which someone with the right of way is worth pointing out. */
+const WATCH_SECONDS = 8
 /** Seconds ahead that a cyclist coming up beside a right turn counts. */
 const RIDER_AHEAD = 3.2
 
@@ -224,21 +226,26 @@ export class TrafficManager {
     script.list.forEach((entry, i) => {
       if (script.out[i] || this.time < script.start + (entry.at ?? 0)) return
       script.out[i] = true
-      const leg = [...this.network.legs()].find((l) => this.network.control(l)?.approach.id === entry.approach)
-      if (!leg) return
-      const spec = KINDS[entry.kind]
-      const center = this.network.control(leg)!.approach.stopLine.center
-      const line = projectOn(lanesOf(leg)[0].points, center[0], center[2]).s
-      const total = lengthOf(lanesOf(leg)[0].points)
-      const back = entry.back + spec.length / 2
-      const legs = upstream(this.network, leg, back + total - line + 5)
-      const run = legs.reduce((sum, l) => sum + lengthOf(lanesOf(l)[0].points), 0)
-      const from = Math.max(0, run - (total - line) - back)
-      const lane = Math.min(entry.lane ?? 9, lanesOf(legs[0]).length - 1)
-      const route = routeAlong(this.network, legs, lane, from, follow(this.network, entry.go), entry.kind === 'cyclist')
-      route.extend(60)
-      this.add(entry.kind, route, entry.speed ?? (entry.kind === 'cyclist' ? 5 : leg.link.speedMph * 0.4), spec.colors[i % spec.colors.length], entry.tag)
+      this.send(entry, i)
     })
+  }
+
+  /** Puts one more vehicle on the road, among whoever is there. */
+  send(entry: StagedVehicle, i = 0): void {
+    const leg = [...this.network.legs()].find((l) => this.network.control(l)?.approach.id === entry.approach)
+    if (!leg) return
+    const spec = KINDS[entry.kind]
+    const center = this.network.control(leg)!.approach.stopLine.center
+    const line = projectOn(lanesOf(leg)[0].points, center[0], center[2]).s
+    const total = lengthOf(lanesOf(leg)[0].points)
+    const back = entry.back + spec.length / 2
+    const legs = upstream(this.network, leg, back + total - line + 5)
+    const run = legs.reduce((sum, l) => sum + lengthOf(lanesOf(l)[0].points), 0)
+    const from = Math.max(0, run - (total - line) - back)
+    const lane = Math.min(entry.lane ?? 9, lanesOf(legs[0]).length - 1)
+    const route = routeAlong(this.network, legs, lane, from, follow(this.network, entry.go), entry.kind === 'cyclist')
+    route.extend(60)
+    this.add(entry.kind, route, entry.speed ?? (entry.kind === 'cyclist' ? 5 : leg.link.speedMph * 0.4), spec.colors[i % spec.colors.length], entry.tag)
   }
 
   /** Forgets everyone, for when the player is put somewhere new. */
@@ -287,30 +294,48 @@ export class TrafficManager {
       && this.cuts(v, v.route.onRing(v.s), approach, movement, !!control?.allWay && this.holding.get(control.id) === v.id))
   }
 
+  /** Everyone on the way with the right of way over this approach, near or far. `now` means going would cut them off. */
+  priority(approach: NavApproach, movement: Movement): { body: Vehicle; now: boolean }[] {
+    const control = this.controls.get(approach.id)
+    const out: { body: Vehicle; now: boolean }[] = []
+    for (const body of this.vehicles) {
+      const stopping = !!control?.allWay && body.route.marks.some((m) => m.kind === 'control' && m.ref.control.id === control.id && m.s > body.cleared)
+      const now = !stopping && this.cuts(body, body.route.onRing(body.s), approach, movement, !!control?.allWay && this.holding.get(control.id) === body.id)
+      const first = movement === 'cross' && this.outOfTurn(approach) && body.waitingAt === control?.id
+      if (now || first || (!stopping && this.arrival(body, approach, movement) < WATCH_SECONDS)) out.push({ body, now: now || first })
+    }
+    return out
+  }
+
   /** Seconds until the next vehicle with the right of way arrives, or Infinity. For explaining gaps. */
   gap(approach: NavApproach, movement: Movement): number {
-    let soonest = Infinity
-    for (const v of this.vehicles) {
-      const [sx, , sz] = approach.stopLine.center
-      const past = movement === 'enterRoundabout' ? 5 : 9
-      const dx = sx + Math.sin(approach.heading) * past - v.x
-      const dz = sz + Math.cos(approach.heading) * past - v.z
-      if (v.speed < 1) continue
-      const turn = Math.abs(wrap(v.heading - approach.heading))
-      const toward = dx * Math.sin(v.heading) + dz * Math.cos(v.heading)
-      const lateral = Math.abs(dx * Math.cos(v.heading) - dz * Math.sin(v.heading))
-      if (movement === 'enterRoundabout' ? !v.route.onRing(v.s) || Math.hypot(dx, dz) > 45
-        : movement === 'turnLeft' ? turn < Math.PI * 0.75 : turn < Math.PI / 4 || turn > Math.PI * 0.75) continue
-      if (toward > -2 && (movement === 'enterRoundabout' || lateral < 12)) soonest = Math.min(soonest, Math.max(0, toward) / v.speed)
-    }
-    return soonest
+    return this.vehicles.reduce((soonest, v) => Math.min(soonest, this.arrival(v, approach, movement)), Infinity)
+  }
+
+  /** Seconds until one vehicle crosses the way of this approach, or Infinity if it will not. */
+  private arrival(v: Vehicle, approach: NavApproach, movement: Movement): number {
+    if (v.speed < 1) return Infinity
+    const [sx, , sz] = approach.stopLine.center
+    const past = movement === 'enterRoundabout' ? 5 : 9
+    const dx = sx + Math.sin(approach.heading) * past - v.x
+    const dz = sz + Math.cos(approach.heading) * past - v.z
+    const turn = Math.abs(wrap(v.heading - approach.heading))
+    const toward = dx * Math.sin(v.heading) + dz * Math.cos(v.heading)
+    const lateral = Math.abs(dx * Math.cos(v.heading) - dz * Math.sin(v.heading))
+    if (movement === 'enterRoundabout' ? !v.route.onRing(v.s) || Math.hypot(dx, dz) > 45
+      : movement === 'turnLeft' ? turn < Math.PI * 0.75 : turn < Math.PI / 4 || turn > Math.PI * 0.75) return Infinity
+    return toward > -2 && (movement === 'enterRoundabout' || lateral < 12) ? Math.max(0, toward) / v.speed : Infinity
   }
 
   /** Is a cyclist beside or coming up on the right of a car, so that turning right would cut them off? */
   riderBeside(car: { x: number; z: number; heading: number }): boolean {
+    return this.ridersBeside(car).length > 0
+  }
+
+  ridersBeside(car: { x: number; z: number; heading: number }): Vehicle[] {
     const sin = Math.sin(car.heading)
     const cos = Math.cos(car.heading)
-    return this.vehicles.some((v) => {
+    return this.vehicles.filter((v) => {
       if (v.kind !== 'cyclist' || v.speed < 0.5 || Math.cos(v.heading - car.heading) < 0.8) return false
       const dx = v.x - car.x
       const dz = v.z - car.z

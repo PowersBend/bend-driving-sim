@@ -18,10 +18,20 @@ export const RULES: Record<ScoreRule, { name: string; citation: string }> = {
   // Yield signs at the entry; an appropriate signal at the exit.
   roundabout: { name: 'Roundabout', citation: 'ORS 811.260(16), 811.400(1)(b)' },
   flashingYellow: { name: 'Flashing yellow arrow', citation: 'ORS 811.260(13)' },
+  // Finish a left turn in the lane it was begun in, and stay within that lane on the way through.
+  turnLane: { name: 'Dual left-turn lanes', citation: 'ORS 811.340(1), 811.370' },
   // Yield to riders in a bicycle lane, including when turning across it.
   bikeLane: { name: 'Bike lane', citation: 'ORS 811.050' },
   // Stop, and stay stopped, for anyone crossing in your lane or the one beside it, painted crosswalk or not.
   crosswalk: { name: 'Pedestrian in crosswalk', citation: 'ORS 811.028' },
+}
+
+/** Clear space, in meters, between the middle of the car and the line beside its turning lane. Less than this and a wheel is on the line. */
+export const TURN_LANE_CLEAR = 0.8
+
+/** Tier for keeping to one lane of a dual left turn. `clear` is the least room there was, negative once across. */
+export function gradeTurnLane(clear: number): ScoreTier {
+  return clear >= TURN_LANE_CLEAR ? 'gold' : clear > 0 ? 'yellow' : 'red'
 }
 
 /** Below this the car counts as stopped. */

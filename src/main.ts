@@ -6,6 +6,7 @@ import { InputManager } from './controls/InputManager.ts'
 import type { ControlMode } from './controls/types.ts'
 import { PlannerPointer } from './controls/PlannerPointer.ts'
 import { EventBus, type GameMode, type SpawnPoint, type TrafficDensity } from './events.ts'
+import { CoPilot, type Trip } from './modes/CoPilot.ts'
 import { ExamRoute } from './modes/ExamRoute.ts'
 import { nextJunction } from './modes/planPath.ts'
 import { SketchPlanner } from './modes/SketchPlanner.ts'
@@ -16,6 +17,7 @@ import { PHYSICS_DT, VehiclePhysics, type VehicleState } from './physics/Vehicle
 import { DEFAULT_VEHICLE } from './physics/vehicles.ts'
 import { InstructorFeedback } from './rules/InstructorFeedback.ts'
 import { OregonRulesEngine } from './rules/OregonRulesEngine.ts'
+import { CoPilotBanner } from './ui/CoPilotBanner.ts'
 import { DashGps } from './ui/DashGps.ts'
 import { DebugHud } from './ui/DebugHud.ts'
 import { ExamBar } from './ui/ExamBar.ts'
@@ -44,6 +46,7 @@ import { FoliageManager } from './world/FoliageManager.ts'
 import { HorizonRing } from './world/HorizonRing.ts'
 import { IntersectionProps } from './world/IntersectionProps.ts'
 import { LessonMarkers } from './world/LessonMarkers.ts'
+import { SightlineOverlay } from './world/SightlineOverlay.ts'
 import { PlanOverlay } from './world/PlanOverlay.ts'
 import { TileStreamer } from './world/TileStreamer.ts'
 import { VehicleRig, type GroundPose } from './world/VehicleRig.ts'
@@ -121,7 +124,22 @@ const heightAt = (x: number, z: number, from: number) => tiles.heightAt(x, z, fr
 const planOverlay = new PlanOverlay(heightAt)
 const markers = new LessonMarkers(heightAt)
 const breadcrumbs = new Breadcrumbs(heightAt)
-const exam = new ExamRoute(bus, loadAllNav)
+const exam = new ExamRoute(bus, loadAllNav, {
+  now: () => rules.time,
+  place: (spot, clock) => {
+    spawnAt(spot)
+    rules.skipTo(clock)
+  },
+  cross: (walk) => pedestrians.cross(walk),
+  send: (vehicle) => traffic.send(vehicle),
+})
+const copilot = new CoPilot(bus, {
+  network: traffic.network,
+  priority: (approach, movement) => traffic.priority(approach, movement),
+  riders: (car) => traffic.ridersBeside(car).map((body) => ({ body, now: true })),
+  walkers: (walk) => pedestrians.crossing().filter((p) => p.walk?.id === walk),
+})
+const sightlines = new SightlineOverlay(heightAt)
 /** The car was just put somewhere, and the map has not caught up yet. */
 let arriving = false
 const course = new TutorialCourse(DEFAULT_VEHICLE, traffic, pedestrians, planner, {
@@ -161,7 +179,7 @@ let ghostRig = new VehicleRig(ghostModel(createPlaceholderModel(DEFAULT_VEHICLE)
 ghostRig.root.visible = false
 const cameras = new CameraRig(DEFAULT_VEHICLE)
 scene.add(horizon.group, tiles.group, foliage.group, props.group, traffic.group, pedestrians.group, rig.root, ghostRig.root, planOverlay.group,
-  markers.group, breadcrumbs.mesh)
+  markers.group, breadcrumbs.mesh, sightlines.group)
 loadVehicleModel(DEFAULT_VEHICLE)
   .then((model) => {
     // Copied first, because the rig takes the model apart.
@@ -186,7 +204,7 @@ const previous: VehicleState = { ...physics.state }
 const shown: VehicleState = { ...physics.state }
 const pose: GroundPose = { y: 0, slope: 0, bank: 0 }
 
-/** Where driving begins, and the exam too. */
+/** Where driving begins. */
 let downtown: SpawnPoint | null = null
 tiles.start()
   .then(({ spawn }) => {
@@ -249,9 +267,9 @@ bus.on('action', (action) => {
   // The map also pauses driving.
   else if (mapOpen) return
   else if (action === 'togglePlanner') {
-    if (exam.active) bus.emit('coach', 'Press Finish and Grade first, then open the tutorials.')
+    if (exam.active) bus.emit('coach', 'Press Finish & Grade first, then open the tutorials.')
     else setGameMode('tutorials')
-  } else if (exam.active && exam.kind === 'exam' && action === 'ghostDemo') bus.emit('coach', 'No demonstrations during the exam. You can do this!')
+  } else if (exam.active && exam.kind === 'exam' && action === 'ghostDemo') bus.emit('coach', 'No demonstrations during the Road Test. You can do this!')
   else if (action === 'signalLeft') physics.toggleSignal('left')
   else if (action === 'signalRight') physics.toggleSignal('right')
   else if (action === 'toggleGear') physics.toggleGear()
@@ -287,12 +305,14 @@ new PlannerToolbar(toolbar, ui, bus)
 new LessonPanel(ui, bus)
 new ExamBar(corner, ui, bus)
 new ScoreToast(ui, bus)
+new CoPilotBanner(ui, bus)
 new ReportCardModal(ui, bus)
 bus.on('mascotUnlocked', () => {
   mascotUnlocked = true
   rig.showMascot(true)
 })
 new InstructorFeedback(bus).start()
+copilot.start()
 
 function setDensity(density: TrafficDensity): void {
   traffic.setDensity(density)
@@ -400,10 +420,7 @@ bus.on('examCommand', (command) => {
   else if (type === 'again') exam.choose()
   else if (type === 'endReplay') stopReplay()
   else if (type === 'replay') startReplay(command.index)
-  else if (type === 'start' && downtown) {
-    spawnAt(downtown)
-    void exam.start(command.kind, downtown)
-  }
+  else if (type === 'start') void exam.start(command.id)
 })
 
 function startReplay(index: number): void {
@@ -415,6 +432,15 @@ function startReplay(index: number): void {
   replayTime = rules.time
   cameras.setView('chase')
   ghost.startOn(show.path, show.finish)
+}
+
+/** What the co-pilot should look at, or null while nobody is driving. */
+function currentTrip(): Trip | null {
+  const car = physics.state
+  if (course.phase === 'running') return { path: course.route, s: course.at.along, car, time: course.time }
+  if (planner.open || course.active || examPaused() || arriving || replayTime === replayTime || !cameras.grounded || car.gear === 'R') return null
+  const set = exam.phase === 'driving' && !exam.strayed ? exam.exam : null
+  return { path: set?.path ?? null, s: exam.s, car, time: rules.time }
 }
 
 function stopReplay(): void {
@@ -695,11 +721,14 @@ function frame(now: number): void {
   followGround(dt)
   rig.update(shown, pose, physics.signalLit)
   cameras.update(shown, pose, rig, input.look, dt)
+  rig.showFittings(!cameras.inside)
   rig.root.visible = replayTime !== replayTime
   planOverlay.update(cameras.camera)
   markers.update(course.goal, course.hazards, course.phase === 'planning' && !planner.path ? physics.state : null, cameras.camera, now)
   const route = exam.phase === 'driving' && !planner.open && exam.exam ? exam.exam.path : null
   breadcrumbs.update(route, exam.s, pose.y)
+  copilot.update(currentTrip(), now)
+  sightlines.update(copilot.sight, { x: shown.x, y: pose.y, z: shown.z, heading: shown.heading }, now)
   if (gps.update(now, route, exam.s, shown)) gpsPicture.needsUpdate = true
   horizon.update(cameras.camera)
   foliage.update(cameras.camera)

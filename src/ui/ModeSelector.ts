@@ -1,5 +1,5 @@
 import type { ControlMode } from '../controls/types.ts'
-import type { EventBus, FeedbackSettings, TrafficDensity } from '../events.ts'
+import type { EventBus, TrafficDensity, TrainingKey } from '../events.ts'
 
 const MODES: { mode: ControlMode; title: string; detail: string }[] = [
   { mode: 'keyboard', title: 'PC Keyboard', detail: 'W / S gas and brake, A / D steer, or arrows' },
@@ -7,9 +7,9 @@ const MODES: { mode: ControlMode; title: string; detail: string }[] = [
   { mode: 'wheel', title: 'USB Wheel / Gamepad', detail: 'Plug it in, then press any button' },
 ]
 
-const FEEDBACK: { key: keyof FeedbackSettings; label: string }[] = [
-  { key: 'sound', label: 'Sounds' },
-  { key: 'voice', label: 'Voice' },
+const TRAINING: { key: TrainingKey; label: string; about: string }[] = [
+  { key: 'cues', label: 'Co-Pilot Cues', about: 'What to do, before each intersection' },
+  { key: 'sightlines', label: 'Sightline Highlights', about: 'Signal zone, and who goes first' },
 ]
 
 const DENSITIES: { density: TrafficDensity; label: string }[] = [
@@ -18,7 +18,7 @@ const DENSITIES: { density: TrafficDensity; label: string }[] = [
   { density: 'rush', label: 'Bend Rush' },
 ]
 
-/** The Controls button and its small panel: control modes, traffic, sound switches and the key legend. Driving continues while it is open. */
+/** The Controls button and its small panel: control modes, traffic, training aids, sound and the key legend. Driving continues while it is open. */
 export class ModeSelector {
   private button = document.createElement('button')
   private panel = document.createElement('div')
@@ -76,21 +76,22 @@ export class ModeSelector {
     }
     this.panel.append(traffic)
     const switches = document.createElement('div')
-    switches.className = 'feedback-row'
-    for (const { key, label } of FEEDBACK) {
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.className = 'mode-option'
-      button.addEventListener('click', () => {
-        button.blur()
-        bus.emit('feedbackToggled', key)
+    switches.className = 'training-rows'
+    for (const { key, label, about } of TRAINING) {
+      const toggle = this.toggle(switches, () => bus.emit('trainingToggled', key))
+      bus.on('trainingChanged', (settings) => {
+        const on = settings[key] && !settings.locked
+        toggle.replaceChildren(label, Object.assign(document.createElement('em'), { textContent: on ? 'On' : 'Off' }),
+          Object.assign(document.createElement('span'), { textContent: settings.locked ? 'Off during the Road Test' : about }))
+        toggle.disabled = settings.locked
+        toggle.setAttribute('aria-pressed', String(on))
       })
-      bus.on('feedbackChanged', (settings) => {
-        button.textContent = `${label}: ${settings[key] ? 'on' : 'off'}`
-        button.setAttribute('aria-pressed', String(settings[key]))
-      })
-      switches.append(button)
     }
+    const sound = this.toggle(switches, () => bus.emit('feedbackToggled', 'sound'))
+    bus.on('feedbackChanged', (settings) => {
+      sound.replaceChildren('Sounds', Object.assign(document.createElement('em'), { textContent: settings.sound ? 'On' : 'Off' }))
+      sound.setAttribute('aria-pressed', String(settings.sound))
+    })
     this.panel.append(switches)
     const legend = document.createElement('p')
     legend.className = 'mode-keys'
@@ -119,6 +120,18 @@ export class ModeSelector {
     bus.on('plannerChanged', ({ phase }) => {
       if (phase === 'planning' && !this.panel.hidden) this.setOpen(false)
     })
+  }
+
+  private toggle(parent: HTMLElement, press: () => void): HTMLButtonElement {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'mode-option'
+    button.addEventListener('click', () => {
+      button.blur()
+      press()
+    })
+    parent.append(button)
+    return button
   }
 
   private setOpen(open: boolean): void {

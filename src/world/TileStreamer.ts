@@ -38,7 +38,9 @@ interface Tile {
   nav: TileNav
   /** Sloped or raised road pieces, 8 numbers each: x0 y0 z0 x1 y1 z1 left right. */
   ramps: Float32Array
-  curbs: Curbs | null
+  curbs: DrawnHeights | null
+  /** Hills only: pavement there lies above the ground it was draped over. */
+  roads: DrawnHeights | null
 }
 
 /** Keeps the 3x3 map tiles around the car loaded and answers questions about the ground. */
@@ -134,8 +136,9 @@ export class TileStreamer {
       const y = r[i + 1] + t * (r[i + 4] - r[i + 1])
       if (y > best && y <= from + MAX_STEP) best = y
     }
-    const curb = tile.curbs ? tile.curbs.heightAt(x, z) : 0
-    if (curb > best && curb <= from + MAX_STEP) best = curb
+    const reach = Math.max(from, best) + MAX_STEP
+    if (tile.roads) best = Math.max(best, tile.roads.heightAt(x, z, reach))
+    if (tile.curbs) best = Math.max(best, tile.curbs.heightAt(x, z, reach))
     return best
   }
 
@@ -188,7 +191,8 @@ export class TileStreamer {
       ])
       prepare(scene)
       if (this.wanted(tx, tz)) {
-        this.tiles.set(id, { tx, tz, scene, nav, ramps: collectRamps(nav), curbs: Curbs.from(scene, tx * this.manifest!.tileSize, tz * this.manifest!.tileSize, this.manifest!.tileSize) })
+        const size = this.manifest!.tileSize
+        this.tiles.set(id, { tx, tz, scene, nav, ramps: collectRamps(nav), curbs: DrawnHeights.from(scene, 'Sidewalks', tx * size, tz * size, size), roads: nav.terrain ? DrawnHeights.from(scene, 'Roads', tx * size, tz * size, size) : null })
         this.group.add(scene)
         this.navVersion++
       } else {
@@ -227,8 +231,8 @@ export class TileStreamer {
 
 const CURB_CELL = 10
 
-/** Looks up the height of the raised sidewalks from their own triangles, so tires and feet meet what is drawn. */
-class Curbs {
+/** Looks up the height of sidewalks or roads from their own triangles, so tires and feet meet what is drawn. */
+class DrawnHeights {
   private x0: number
   private z0: number
   private across: number
@@ -238,9 +242,9 @@ class Curbs {
   private starts: Int32Array
   private list: Int32Array
 
-  static from(scene: THREE.Object3D, x0: number, z0: number, size: number): Curbs | null {
-    const mesh = scene.getObjectByName('Sidewalks')
-    return mesh instanceof THREE.Mesh ? new Curbs(mesh.geometry as THREE.BufferGeometry, x0, z0, size) : null
+  static from(scene: THREE.Object3D, name: string, x0: number, z0: number, size: number): DrawnHeights | null {
+    const mesh = scene.getObjectByName(name)
+    return mesh instanceof THREE.Mesh ? new DrawnHeights(mesh.geometry as THREE.BufferGeometry, x0, z0, size) : null
   }
 
   private constructor(geometry: THREE.BufferGeometry, x0: number, z0: number, size: number) {
@@ -273,11 +277,12 @@ class Curbs {
     this.list = Int32Array.from(cells.flat())
   }
 
-  /** 0 where there is no sidewalk. */
-  heightAt(x: number, z: number): number {
+  /** The highest surface no higher than `ceiling`; -Infinity where there is none. */
+  heightAt(x: number, z: number, ceiling: number): number {
     const i = Math.floor((x - this.x0) / CURB_CELL)
     const j = Math.floor((z - this.z0) / CURB_CELL)
-    if (i < 0 || j < 0 || i >= this.across || j >= this.across) return 0
+    if (i < 0 || j < 0 || i >= this.across || j >= this.across) return -Infinity
+    let best = -Infinity
     const c = this.corners
     const at = j * this.across + i
     for (let k = this.starts[at]; k < this.starts[at + 1]; k++) {
@@ -292,9 +297,10 @@ class Curbs {
       const u = ((x - ax) * acz - acx * (z - az)) / area
       const v = (abx * (z - az) - (x - ax) * abz) / area
       if (u < 0 || v < 0 || u + v > 1) continue
-      return c[t + 1] + u * (c[t + 4] - c[t + 1]) + v * (c[t + 7] - c[t + 1])
+      const y = c[t + 1] + u * (c[t + 4] - c[t + 1]) + v * (c[t + 7] - c[t + 1])
+      if (y > best && y <= ceiling) best = y
     }
-    return 0
+    return best
   }
 }
 

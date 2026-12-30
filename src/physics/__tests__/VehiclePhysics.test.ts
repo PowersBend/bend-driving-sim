@@ -1,3 +1,4 @@
+import { BRAKE_RATE, rampPedal } from '../../controls/types.ts'
 import { describe, expect, it } from 'vitest'
 import type { DriveInput } from '../../controls/types.ts'
 import { PHYSICS_DT, VehiclePhysics } from '../VehiclePhysics.ts'
@@ -107,5 +108,35 @@ describe('shifting with the pedals', () => {
     car.autoShift = false
     run(car, BRAKE, 2)
     expect(car.state.gear).toBe('D')
+  })
+})
+
+describe('braking', () => {
+  /** From this many mph, with a brake key held down. Returns meters to stop and the hardest braking. */
+  function stop(mph: number) {
+    const car = new VehiclePhysics(NORDIC_CX90)
+    car.state.speed = mph * MPH
+    let brake = 0
+    let hardest = 0
+    let early = 0
+    for (let t = 0; car.state.speed > 0 && t < 10; t += PHYSICS_DT) {
+      const before = car.state.speed
+      brake = rampPedal(brake, true, PHYSICS_DT, BRAKE_RATE)
+      car.step({ steer: 0, throttle: 0, brake, analogSteer: false })
+      hardest = Math.max(hardest, (before - car.state.speed) / PHYSICS_DT)
+      if (t < 0.25) early = before - car.state.speed > 0 ? (before - car.state.speed) / PHYSICS_DT : early
+    }
+    return { meters: Math.hypot(car.state.x, car.state.z), hardest, early }
+  }
+
+  it('reaches about 7.8 m/s², and bites within a quarter second', () => {
+    const { hardest, early } = stop(30)
+    expect(hardest).toBeGreaterThan(7.6)
+    expect(hardest).toBeLessThan(8.6)
+    expect(early).toBeGreaterThan(5)
+  })
+
+  it('stops from 30 mph in under 15 m', () => {
+    expect(stop(30).meters).toBeLessThan(15)
   })
 })

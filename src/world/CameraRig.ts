@@ -146,6 +146,11 @@ export class CameraRig {
     this.updateFov()
   }
 
+  /** Seen from the driver's own eyes. */
+  get inside(): boolean {
+    return this.view === 'cockpit' && this.grounded
+  }
+
   setView(view: CameraView): void {
     if (view !== this.view) this.toggle()
   }

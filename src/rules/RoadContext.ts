@@ -1,4 +1,4 @@
-import type { NavApproach, NavControl, NavLane, NavLink, NavSignalZone, TileNav } from '../world/navTypes.ts'
+import type { NavApproach, NavControl, NavLane, NavLink, NavSignalZone, Point3, TileNav } from '../world/navTypes.ts'
 import { planSignals, type SignalPlan } from '../world/signalPhases.ts'
 
 /** Meters around the car that rules look at. */
@@ -142,6 +142,14 @@ export class RoadContext {
   laneOffset = Infinity
   /** Radians between the car and that lane. */
   laneAngle = 0
+
+  /** Meters from a point to a path, and how far past the end of it the point is; negative before the end. */
+  offPath(points: readonly Point3[], x: number, z: number): { gap: number; past: number } {
+    const gap = Math.abs(project(points, x, z))
+    const [a, b] = [points[points.length - 2], points[points.length - 1]]
+    const length = Math.hypot(b[0] - a[0], b[2] - a[2]) || 1
+    return { gap, past: ((x - b[0]) * (b[0] - a[0]) + (z - b[2]) * (b[2] - a[2])) / length }
+  }
 
   /** How far right of a lane's center a point is, for a driver with this heading. */
   rightOf(lane: NavLane, x: number, z: number, heading: number): number {

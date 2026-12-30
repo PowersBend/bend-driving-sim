@@ -142,6 +142,11 @@ export class TutorialCourse {
     this.rules.loadRoads(tiles)
   }
 
+  /** The plan being driven, or null if none is. */
+  get route(): PlannedPath | null {
+    return this.phase === 'running' ? this.path : null
+  }
+
   /** A lesson has the streets, with its own signal clock. */
   get live(): boolean {
     return this.phase === 'planning' || this.phase === 'running' || this.phase === 'card'

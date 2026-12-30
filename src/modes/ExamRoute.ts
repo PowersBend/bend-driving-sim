@@ -3,11 +3,14 @@
  * Plans the route, follows the car along it, and keeps what the rules engine scored.
  */
 import type { EventBus, ScoreEvent, ScoreRule, ScoreTier } from '../events.ts'
-import type { TileNav } from '../world/navTypes.ts'
+import type { NavCrosswalk, TileNav } from '../world/navTypes.ts'
+import { leftLight, throughLight } from '../world/signalPhases.ts'
+import type { StagedVehicle } from '../world/TrafficManager.ts'
 import {
   lanesOf, legKey, lengthOf, RoadNetwork, Route, type Choice, type DrivePath, type Leg, type Mark,
 } from '../world/laneGraph.ts'
 import { FEET } from '../rules/rules.ts'
+import { MISSIONS, type Extra, type Goal, type Mission } from './missions.ts'
 import { PlannedPath, planFromSketch, type Placed } from './planPath.ts'
 
 export type ExamKind = 'guided' | 'exam'
@@ -30,6 +33,17 @@ export interface ExamView {
   text: string
   distance: string
   failed: boolean
+  mission: string
+}
+
+/** What a mission needs done in the world around it. */
+export interface MissionHost {
+  /** Puts the car somewhere at rest, and moves the signal clock on to `clock`. */
+  place(spot: { x: number; y: number; z: number; heading: number }, clock: number): void
+  now(): number
+  /** Sends someone across a crosswalk, or a vehicle down the road. */
+  cross(walk: NavCrosswalk): void
+  send(vehicle: StagedVehicle): void
 }
 
 export interface ReportMiss {
@@ -52,6 +66,7 @@ export interface ReportCategory {
 
 export interface ReportCard {
   kind: ExamKind
+  mission: string
   /** The whole route was driven. */
   complete: boolean
   average: number | null
@@ -62,16 +77,14 @@ export interface ReportCard {
 }
 
 const CATEGORIES: { name: string; covers: string; rules: readonly ScoreRule[] }[] = [
-  { name: 'Signaling', covers: 'Turns and lane changes', rules: ['turnSignal', 'laneChange'] },
+  { name: 'Signals and lanes', covers: 'Turns, lane changes, dual left turns', rules: ['turnSignal', 'laneChange', 'turnLane'] },
   { name: 'Stops and lights', covers: 'Stop signs and red lights', rules: ['stopSign', 'redLight'] },
   { name: 'Yielding', covers: 'Flashing yellow arrows, people walking, cyclists', rules: ['flashingYellow', 'crosswalk', 'bikeLane'] },
   { name: 'Roundabouts', covers: 'Yielding in, signaling out', rules: ['roundabout'] },
 ]
-/** Reed Market Road & Bond Street. */
-const ROUNDABOUT = { x: -252, z: 731, reach: 90 }
+/** How near a named roundabout its entries are. */
+const RING_REACH = 90
 const PASS = 80
-/** Stages of the route: a stop sign, a flashing yellow left, into the roundabout, past an exit, and out. */
-const STAGES = 5
 const PAST_END = 80
 /** Extra meters a turn is worth avoiding. */
 const TURN_COST = 200
@@ -82,6 +95,10 @@ const TRAIL_LENGTH = 200
 /** The replay starts this far before the mistake and ends this far past it. */
 const REPLAY_BEFORE = 95
 const REPLAY_AFTER = 45
+/** How far ahead of the car a mission's extras appear, and how far from the line a cyclist starts. */
+const WALKER_AHEAD = 62
+const RIDER_AHEAD = 160
+const RIDER_BACK = 70
 
 /** One tier for an average. */
 export const tierFor = (percent: number): ScoreTier => (percent >= 95 ? 'gold' : percent >= PASS ? 'green' : percent >= 50 ? 'yellow' : 'red')
@@ -93,8 +110,8 @@ export interface Exam {
   stages: number[]
 }
 
-/** The shortest pleasant way from a car through every stage not done yet. */
-export function planExam(network: RoadNetwork, car: Placed, done = 0): Exam | null {
+/** The shortest pleasant way from a car through every goal not reached yet, in order. */
+export function planExam(network: RoadNetwork, car: Placed, goals: readonly Goal[], done = 0): Exam | null {
   const found = network.locate(car.x, car.z, car.heading, 9)
   if (!found) return null
   interface Node { leg: Leg; stage: number; cost: number; back: Node | null; done: boolean }
@@ -116,7 +133,7 @@ export function planExam(network: RoadNetwork, car: Placed, done = 0): Exam | nu
       const node = bucket[k]
       if (node.done || nodes.get(`${legKey(node.leg)}|${node.stage}`) !== node) continue
       node.done = true
-      if (node.stage === STAGES) {
+      if (node.stage === goals.length) {
         end = node
         break
       }
@@ -127,7 +144,7 @@ export function planExam(network: RoadNetwork, car: Placed, done = 0): Exam | nu
         if (exit.link.highway.startsWith('trunk') || exit.link.highway.startsWith('motorway')) continue
         const turning = exit.side !== 'straight' && !leg.link.roundabout && !exit.link.roundabout
         const slow = leg.link.highway === 'residential' ? 1.6 : 1
-        reach(exit, advance(network, leg, exits, exit, node.stage), node.cost + length * slow + (turning ? TURN_COST : 0), node)
+        reach(exit, advance(network, leg, exits, exit, goals, node.stage), node.cost + length * slow + (turning ? TURN_COST : 0), node)
       }
     }
   }
@@ -143,19 +160,25 @@ export function planExam(network: RoadNetwork, car: Placed, done = 0): Exam | nu
 }
 
 /** The stage reached by going from one leg to the next. */
-function advance(network: RoadNetwork, leg: Leg, exits: readonly Choice[], next: Choice, stage: number): number {
+function advance(network: RoadNetwork, leg: Leg, exits: readonly Choice[], next: Choice, goals: readonly Goal[], stage: number): number {
+  return stage < goals.length && reaches(network, leg, exits, next, goals[stage]) ? stage + 1 : stage
+}
+
+function reaches(network: RoadNetwork, leg: Leg, exits: readonly Choice[], next: Choice, goal: Goal): boolean {
   const ref = network.control(leg)
-  if (stage === 0) return ref?.control.type === 'stop' && ref.control.source !== 'inferred' ? 1 : 0
-  if (stage === 1) {
-    return next.side === 'left' && ref?.approach.leftTurn?.signal === 'flashing_yellow_arrow' && /\b3rd St/.test(leg.link.name ?? '') ? 2 : 1
+  switch (goal.kind) {
+    case 'pass': return ref?.control.id === goal.control && (!goal.approach || ref.approach.id === goal.approach)
+    case 'stop': return ref?.control.type === 'stop' && ref.control.source !== 'inferred'
+    case 'turn': return next.side === goal.side && !next.link.roundabout && !leg.link.roundabout
+      && (!goal.control || ref?.control.id === goal.control)
+      && (!goal.street || goal.street.test(leg.link.name ?? ''))
+      && (!goal.arrow || ref?.approach.leftTurn?.signal === 'flashing_yellow_arrow')
+    case 'enter': return !!ref?.control.roundabout && next.link.roundabout
+      && (!goal.near || Math.hypot(ref.control.position[0] - goal.near.x, ref.control.position[2] - goal.near.z) < RING_REACH)
+    // Around past at least one way out, so there is something to signal.
+    case 'around': return leg.link.roundabout && next.link.roundabout && exits.some((e) => !e.link.roundabout)
+    case 'leave': return leg.link.roundabout && !next.link.roundabout
   }
-  if (stage === 2) {
-    const here = ref?.control.roundabout && Math.hypot(ref.control.position[0] - ROUNDABOUT.x, ref.control.position[2] - ROUNDABOUT.z) < ROUNDABOUT.reach
-    return here && next.link.roundabout ? 3 : 2
-  }
-  // Around past at least one way out, so there is something to signal.
-  if (stage === 3) return leg.link.roundabout && next.link.roundabout && exits.some((e) => !e.link.roundabout) ? 4 : 3
-  return leg.link.roundabout && !next.link.roundabout ? 5 : stage
 }
 
 function build(network: RoadNetwork, legs: Leg[], stageLegs: number[], found: { lane: number; s: number }, car: Placed): Exam {
@@ -172,16 +195,18 @@ function build(network: RoadNetwork, legs: Leg[], stageLegs: number[], found: { 
   const route = new Route(network, legs[0], found.lane, found.s, (_from, exits) => {
     const next = legs[++i]
     if (next) return exits.find((e) => legKey(e) === legKey(next)) ?? null
-    // A little further down the last street, to finish well clear of the roundabout.
+    // A little further down the last street, to finish well clear of the last junction.
     return i < legs.length + 6 ? exits.find((e) => e.side === 'straight' && !e.link.roundabout) ?? null : null
   }, false, (leg) => lanes.get(legKey(leg)))
   route.extend(Infinity)
   const spot = { x: 0, y: 0, z: 0, heading: 0 }
   route.sample(0, spot)
   const right = -(car.x - spot.x) * Math.cos(spot.heading) + (car.z - spot.z) * Math.sin(spot.heading)
-  const exitsRing = route.marks.filter((m) => m.kind === 'turn' && m.lead < 20)
-  const last = exitsRing[exitsRing.length - 1]
-  const length = Math.min(route.end - 2, last.s + PAST_END)
+  // Where the last leg begins, going by the lanes driven.
+  let last = -found.s
+  for (const leg of legs.slice(0, -1)) last += lengthOf(lanesOf(leg)[0].points)
+  const turn = route.marks.findLast((m) => m.kind === 'turn' && m.end < last + 30)
+  const length = Math.min(route.end - 2, Math.max(last, turn?.kind === 'turn' ? turn.end : 0) + PAST_END)
   const path = new PlannedPath(route, length, right, 0, 25, false)
 
   // How many ways out each roundabout is taken past, in order.
@@ -254,6 +279,9 @@ interface Scored {
 export class ExamRoute {
   phase: ExamPhase = 'off'
   kind: ExamKind = 'guided'
+  mission: Mission = MISSIONS[0]
+  /** The car has left the route and it has not been replanned yet. */
+  strayed = false
   exam: Exam | null = null
   /** Meters along the route. */
   s = 0
@@ -268,11 +296,13 @@ export class ExamRoute {
   private stage = 0
   private failed = false
   private shown = ''
-  private announced = ''
   private complete = false
   private attempt = 0
+  private extras: Extra[] = []
+  private host: MissionHost
 
-  constructor(bus: EventBus, loadTiles: () => Promise<TileNav[]>) {
+  constructor(bus: EventBus, loadTiles: () => Promise<TileNav[]>, host: MissionHost) {
+    this.host = host
     this.bus = bus
     this.loadTiles = loadTiles
     bus.on('score', (score) => {
@@ -287,7 +317,7 @@ export class ExamRoute {
     return this.phase !== 'off'
   }
 
-  /** Offers the choice between coaching and an exam. */
+  /** Offers the five missions. */
   choose(): void {
     this.attempt++
     this.exam = null
@@ -302,9 +332,10 @@ export class ExamRoute {
     this.to('off')
   }
 
-  /** Plans the route from `car`. False if it was called off or could not load. */
-  async start(kind: ExamKind, car: Placed): Promise<boolean> {
-    this.kind = kind
+  /** Plans a mission and puts the car at its start. False if it was called off or could not load. */
+  async start(id: number): Promise<boolean> {
+    this.mission = MISSIONS.find((m) => m.id === id) ?? MISSIONS[0]
+    this.kind = this.mission.test ? 'exam' : 'guided'
     const attempt = ++this.attempt
     this.failed = false
     this.to('loading')
@@ -315,8 +346,9 @@ export class ExamRoute {
       console.warn('The city map did not load.', error)
     }
     if (attempt !== this.attempt) return false
-    this.exam = this.loaded ? planExam(this.network, car) : null
-    if (!this.exam) {
+    const spot = this.loaded ? startOf(this.network, this.mission) : null
+    this.exam = spot && planExam(this.network, spot, this.mission.goals)
+    if (!this.exam || !spot) {
       this.failed = true
       this.to('choose')
       return false
@@ -326,7 +358,9 @@ export class ExamRoute {
     this.scored = []
     this.trail = []
     this.complete = false
-    this.announced = ''
+    this.strayed = false
+    this.extras = [...(this.mission.extras ?? [])]
+    this.host.place(spot, this.mission.firstLight ? clockFor(this.exam.path, this.host.now(), this.mission.firstLight) : this.host.now())
     this.to('driving')
     return true
   }
@@ -342,8 +376,10 @@ export class ExamRoute {
     }
     if (++this.odd % 12) return
     const near = exam.path.nearest(car.x, car.z, this.s - 60, this.s + 60)
-    if (near.distance < OFF_ROUTE) {
+    this.strayed = near.distance >= OFF_ROUTE
+    if (!this.strayed) {
       this.s = near.s
+      this.sendExtras(exam)
       while (this.stage < exam.stages.length && exam.stages[this.stage] < this.s - 25) this.stage++
       if (this.s > exam.path.end - 6) {
         this.complete = true
@@ -352,13 +388,13 @@ export class ExamRoute {
       }
     } else if (time - this.lastTry > REROUTE_EVERY) {
       this.lastTry = time
-      const again = planExam(this.network, car, this.stage)
+      const again = planExam(this.network, car, this.mission.goals, this.stage)
       if (again) {
         // What was already done stays done.
         for (let k = 0; k < this.stage; k++) again.stages[k] = -Infinity
         this.exam = again
         this.s = 0
-        this.bus.emit('guide', 'Rerouting. Carry on when it is safe.')
+        this.bus.emit('coach', 'New route from here. Carry on when it is safe.')
       }
     }
     this.refresh()
@@ -385,7 +421,7 @@ export class ExamRoute {
       return { name, covers, count: own.length, percent: Math.round(mean(own)), tier: own.length ? tierFor(mean(own)) : null }
     })
     return {
-      kind: this.kind, complete: this.complete, average, tier: average === null ? null : tierFor(average),
+      kind: this.kind, mission: this.mission.title, complete: this.complete, average, tier: average === null ? null : tierFor(average),
       passed: this.complete && average !== null && average >= PASS && !scores.some((s) => s.tier === 'red'),
       categories,
       misses: this.misses().map(({ score, path }) => ({
@@ -409,6 +445,22 @@ export class ExamRoute {
   }
 
   // -- inside
+
+  /** Brings on the people a mission promises, once the car is near enough to meet them. */
+  private sendExtras({ path }: Exam): void {
+    this.extras = this.extras.filter((extra) => {
+      if (extra.kind === 'walker') {
+        const mark = path.marks.find((m) => m.kind === 'walk' && !m.walk.signalized && m.walk.style !== 'none' && m.s > this.s + WALKER_AHEAD - 15)
+        if (mark?.kind !== 'walk' || mark.s - this.s > WALKER_AHEAD) return true
+        this.host.cross(mark.walk)
+        return false
+      }
+      const mark = path.marks.find((m) => m.kind === 'control' && m.ref.approach.id === extra.approach)
+      if (!mark || mark.s - this.s > RIDER_AHEAD) return !!mark
+      this.host.send({ tag: 'mission-rider', kind: 'cyclist', approach: extra.approach, back: RIDER_BACK, go: extra.go })
+      return false
+    })
+  }
 
   private misses(): Scored[] {
     return this.scored.filter(({ score }) => score.tier === 'red' || score.tier === 'yellow')
@@ -442,15 +494,32 @@ export class ExamRoute {
     if (state === this.shown) return
     this.shown = state
     const text = step ? stepText(step) : ''
-    this.bus.emit('examChanged', { phase: this.phase, kind: this.kind, step: step?.kind ?? null, text: onSign(text), distance, failed: this.failed })
-    if (!step || step.kind === 'arrive') return
-    // Said once from afar, and again when it is time to act.
-    const range = away < 75 ? 'near' : away < 260 ? 'far' : ''
-    const key = `${step.s}|${range}`
-    if (!range || key === this.announced) return
-    this.announced = key
-    this.bus.emit('guide', `In ${distance.replace('ft', 'feet').replace('mi', 'miles')}, ${text[0].toLowerCase()}${text.slice(1)}.`)
+    this.bus.emit('examChanged', { phase: this.phase, kind: this.kind, step: step?.kind ?? null, text: onSign(text), distance, failed: this.failed, mission: this.mission.title })
   }
+}
+
+/** The start of a mission, in the middle of its lane. */
+function startOf(network: RoadNetwork, { start }: Mission): (Placed & { y: number }) | null {
+  const found = network.locate(start.x, start.z, start.heading, 25)
+  if (!found) return null
+  const spot = { x: 0, y: 0, z: 0, heading: 0 }
+  const route = new Route(network, found.leg, found.lane, found.s, () => null)
+  route.extend(Infinity)
+  route.sample(0, spot)
+  return spot
+}
+
+/** A time to start so that the first light has just changed to `want` as the car comes up to it. */
+function clockFor(path: PlannedPath, now: number, want: 'red' | 'flashing_yellow'): number {
+  const mark = path.marks.find((m) => m.kind === 'control' && !!m.ref.plan)
+  if (mark?.kind !== 'control' || !mark.ref.plan) return now
+  const { plan, index } = mark.ref
+  const arrive = 3 + mark.s / 8
+  const shows = (t: number) => (want === 'red' ? throughLight(plan, index, t) : leftLight(plan, index, t)) === want
+  for (let t = now; t < now + plan.cycle; t += 0.5) {
+    if (!shows(t + arrive - 3.5) && shows(t + arrive - 3)) return t
+  }
+  return now
 }
 
 function stepText({ kind, street, exit }: ExamStep): string {

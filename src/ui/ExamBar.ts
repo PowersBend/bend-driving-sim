@@ -1,10 +1,11 @@
 import type { EventBus } from '../events.ts'
 import type { ExamView } from '../modes/ExamRoute.ts'
+import { MISSIONS } from '../modes/missions.ts'
 import { button, el } from './dom.ts'
 
 const ARROWS = { left: '↰', right: '↱', roundabout: '↻', arrive: '⚑' }
 
-/** Mode 2's screens: the choice of coaching or exam, the next direction, and the replay banner. */
+/** Mode 2's screens: the mission menu, the next direction, and the replay banner. */
 export class ExamBar {
   private choose = el('section', 'sheet exam-choose')
   private problem = el('p', 'sheet-lead', 'The city map did not load. Check your connection and try again.')
@@ -17,19 +18,19 @@ export class ExamBar {
 
   constructor(corner: HTMLElement, parent: HTMLElement, bus: EventBus) {
     this.choose.setAttribute('role', 'dialog')
-    this.choose.setAttribute('aria-label', 'Driving Instructor or Exam')
+    this.choose.setAttribute('aria-label', 'Guided Drives and Road Test')
     const top = el('div', 'sheet-top')
-    top.append(el('h2', '', 'Driving Instructor / Exam'), button('hud-button', '✕', 'Back to Free Drive', () => bus.emit('examCommand', { type: 'close' })))
-    this.choose.append(top, el('p', 'sheet-lead',
-      'About 11 minutes from downtown to the Reed Market roundabout, with stop signs, lights, a flashing yellow arrow on 3rd Street and roundabouts. Finish early whenever you like.'), this.problem)
-    for (const [kind, title, about] of [
-      ['guided', 'Guided Drive', 'Coaching after every maneuver'],
-      ['exam', 'Practice Exam', 'No hints on how you did until the end'],
-    ] as const) {
-      const choice = button('welcome-choice', '', title, () => bus.emit('examCommand', { type: 'start', kind }))
-      choice.append(el('b', '', title), el('span', '', about))
-      this.choose.append(choice)
+    top.append(el('h2', '', 'Guided Drives & Road Test'), button('hud-button', '✕', 'Back to Free Drive', () => bus.emit('examCommand', { type: 'close' })))
+    this.choose.append(top, el('p', 'sheet-lead', 'Short, real Bend drives. Finish early whenever you like.'), this.problem)
+    const list = el('div', 'lesson-list')
+    for (const { id, title, focus, about, minutes, test } of MISSIONS) {
+      const row = button(test ? 'lesson-row mission-test' : 'lesson-row', '', title, () => bus.emit('examCommand', { type: 'start', id }))
+      const words = el('span')
+      words.append(el('b', '', title), el('small', 'mission-focus', focus), el('small', '', about))
+      row.append(el('i', '', test ? '★' : String(id)), words, el('em', '', minutes))
+      list.append(row)
     }
+    this.choose.append(list)
 
     this.arrow.setAttribute('aria-hidden', 'true')
     const words = el('div')
