@@ -40,6 +40,7 @@ import { TrafficManager, type Obstacle } from './world/TrafficManager.ts'
 import { skyReflections } from './world/environment.ts'
 import { loadTrafficModel } from './world/loadTrafficModels.ts'
 import { KINDS, type TrafficKind } from './world/trafficModels.ts'
+import { FoliageManager } from './world/FoliageManager.ts'
 import { HorizonRing } from './world/HorizonRing.ts'
 import { IntersectionProps } from './world/IntersectionProps.ts'
 import { LessonMarkers } from './world/LessonMarkers.ts'
@@ -94,6 +95,7 @@ const input = new InputManager(ui, canvas, bus)
 const tiles = new TileStreamer()
 const horizon = new HorizonRing()
 const props = new IntersectionProps()
+const foliage = new FoliageManager()
 const collider = new BuildingCollider()
 physics.collider = collider
 const traffic = new TrafficManager()
@@ -158,7 +160,7 @@ let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICL
 let ghostRig = new VehicleRig(ghostModel(createPlaceholderModel(DEFAULT_VEHICLE)), DEFAULT_VEHICLE)
 ghostRig.root.visible = false
 const cameras = new CameraRig(DEFAULT_VEHICLE)
-scene.add(horizon.group, tiles.group, props.group, traffic.group, pedestrians.group, rig.root, ghostRig.root, planOverlay.group,
+scene.add(horizon.group, tiles.group, foliage.group, props.group, traffic.group, pedestrians.group, rig.root, ghostRig.root, planOverlay.group,
   markers.group, breadcrumbs.mesh)
 loadVehicleModel(DEFAULT_VEHICLE)
   .then((model) => {
@@ -678,6 +680,7 @@ function frame(now: number): void {
     rules.loadRoads(tiles.loadedNav())
     course.loadRoads(tiles.loadedNav())
     props.rebuild(tiles.loadedNav())
+    foliage.load(tiles.loadedNav())
     traffic.loadRoads(tiles.loadedNav())
     pedestrians.loadRoads(tiles.loadedNav())
     collider.load([...tiles.loadedNav()].flatMap((nav) => [...nav.buildings, ...nav.water]))
@@ -699,6 +702,7 @@ function frame(now: number): void {
   breadcrumbs.update(route, exam.s, pose.y)
   if (gps.update(now, route, exam.s, shown)) gpsPicture.needsUpdate = true
   horizon.update(cameras.camera)
+  foliage.update(cameras.camera)
   aimSun()
 
   const steerDeg = THREE.MathUtils.radToDeg(s.steerAngle)

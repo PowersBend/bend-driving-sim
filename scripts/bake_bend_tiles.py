@@ -8,8 +8,8 @@ To cover more of Bend, widen BOUNDS and run again. Tile numbers count from ORIGI
 which must never change, so existing tiles keep their names.
 
 Output
-    public/tiles/tile_{tx}_{tz}.glb        meshes: Ground, Surfaces, Roads, Markings, Buildings
-    public/tiles/tile_{tx}_{tz}_nav.json   lanes, controls, crosswalks (see src/world/navTypes.ts)
+    public/tiles/tile_{tx}_{tz}.glb        meshes: see Tiles.LAYERS
+    public/tiles/tile_{tx}_{tz}_nav.json   lanes, controls, crosswalks, plants (see src/world/navTypes.ts)
     public/tiles/manifest.json             tile list, spawn point, landmarks
     public/models/cascades_horizon.glb     meshes: Sky, Cascades
 
@@ -24,6 +24,7 @@ import io
 import json
 import math
 import random
+import struct
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
@@ -33,7 +34,6 @@ import numpy as np
 import osmnx as ox
 import requests
 import shapely
-import trimesh
 from PIL import Image
 from pyproj import Transformer
 from shapely.geometry import LineString, Polygon, box
@@ -85,23 +85,30 @@ RANK = {'motorway': 6, 'trunk': 5, 'primary': 4, 'secondary': 3, 'tertiary': 2}
 
 ASPHALT = '#4b4d51'
 CONCRETE = '#b4b0a6'
+SIDEWALK = '#9aa0a6'
+CURB_TOP = '#7f858b'
+CURB_LIP = 0.16  # width of the darker edge along the street
+LOT = '#d6d2c8'  # plazas, commercial lots and driveways, much lighter than the sidewalk beside them
+PARKING = '#5d5e60'
 WHITE = '#eceae2'
 YELLOW = '#e3ac1f'
 GREEN = '#2f9e58'
 WALL = '#8d8a82'
-CURB_FACE = '#a29e94'
+CURB_FACE = '#70757b'
 BANK = '#7d7358'
-GLASS = '#3b4a55'
 
-LAND = {'residential': '#98a070', 'grass': '#7f9c52', 'park': '#7f9c52', 'pitch': '#74984c',
-        'golf_course': '#74984c', 'recreation_ground': '#7f9c52', 'cemetery': '#86a05a',
-        'retail': '#a9a393', 'commercial': '#a9a393', 'industrial': '#a69c8a'}
-SAGE = '#a29a76'
+MEADOW = '#6b8252'  # lawns and parks
+SAGE = '#5a7044'  # everything left wild
+LAND = {'residential': MEADOW, 'grass': MEADOW, 'park': MEADOW, 'pitch': '#6a8a4c', 'golf_course': '#6a8a4c',
+        'recreation_ground': MEADOW, 'cemetery': MEADOW, 'retail': LOT, 'commercial': LOT, 'industrial': LOT}
+LOT_REACH = 14.0  # a commercial lot is paved this far from its buildings; past that it is vacant ground
 SIDING = ['#a9744a', '#8c5f3f', '#c19a6b', '#7f7464', '#b7a486', '#6f7f78', '#9b8468', '#a85f43']
 ROOFS = ['#4a4643', '#5a4d43', '#574a45', '#3f4346']
 BRICK = ['#96503b', '#a4604a', '#7e4735', '#b07a54', '#8a5b3c']
 STUCCO = ['#c3b299', '#b3a48e', '#a9927a', '#bcae9c']
 METAL = ['#8b9298', '#a39d90', '#7d8a8c']
+# What a wall is made of, stored in the vertex alpha. Must match SURFACES in src/world/BuildingMaterials.ts.
+PLAIN, BRICKS, LAP, SHINGLE = 1.0, 0.8, 0.6, 0.4
 
 _frame = Transformer.from_crs(
     'EPSG:4326', f'+proj=tmerc +lat_0={ORIGIN[0]} +lon_0={ORIGIN[1]} +datum=WGS84 +units=m', always_xy=True)
@@ -137,32 +144,76 @@ class Mesh:
 
     def __init__(self):
         self.verts, self.colors, self.faces, self.count = [], [], [], 0
+        self.alphas = []
 
-    def add(self, verts, faces, color):
+    def add(self, verts, faces, color, alpha=1.0):
+        """`alpha` is never transparency: the game reads it as a surface code or a direction."""
         verts = np.asarray(verts, float)
         color = linear(color) if isinstance(color, str) else np.asarray(color)
         self.verts.append(verts)
         self.colors.append(np.broadcast_to(color, verts.shape))
+        self.alphas.append(np.broadcast_to(np.asarray(alpha, float), len(verts)))
         self.faces.append(np.asarray(faces) + self.count)
         self.count += len(verts)
 
-    def quad(self, a, b, c, d, color):
-        self.add([a, b, c, d], [[0, 1, 2], [0, 2, 3]], color)
+    def quad(self, a, b, c, d, color, alpha=1.0):
+        self.add([a, b, c, d], [[0, 1, 2], [0, 2, 3]], color, alpha)
 
     def build(self):
         rgb = np.round(np.concatenate(self.colors) * 255).astype(np.uint8)
-        rgba = np.column_stack([rgb, np.full(len(rgb), 255, np.uint8)])
-        return trimesh.Trimesh(np.concatenate(self.verts).astype(np.float32), np.concatenate(self.faces),
-                               vertex_colors=rgba, process=False)
+        rgba = np.column_stack([rgb, np.round(np.concatenate(self.alphas) * 255).astype(np.uint8)])
+        return np.concatenate(self.verts), np.concatenate(self.faces), rgba
+
+
+class Panes:
+    """Window panes, each kept as two opposite corners. The game makes the rectangles when it loads the tile."""
+
+    def __init__(self):
+        self.corners = []
+
+    def add(self, low, high):
+        """(n, 3) lower left and upper right corners, seen from inside."""
+        self.corners.append(np.stack([low, high], 1).reshape(-1, 3))
 
 
 def export_glb(meshes, path):
-    scene = trimesh.Scene()
+    """Writes the meshes compactly: 16-bit indices where they fit, and panes as bare points."""
+    chunks, views, accessors, nodes, shapes = [], [], [], [], []
+
+    def store(array, component, kind, target, **extra):
+        data = array.tobytes()
+        views.append(dict(buffer=0, byteOffset=sum(map(len, chunks)), byteLength=len(data), target=target))
+        chunks.append(data + b'\0' * (-len(data) % 4))
+        accessors.append(dict(bufferView=len(views) - 1, componentType=component, count=len(array), type=kind, **extra))
+        return len(accessors) - 1
+
+    def points(verts):
+        verts = verts.astype('<f4')
+        return store(verts, 5126, 'VEC3', 34962, min=verts.min(0).tolist(), max=verts.max(0).tolist())
+
     for name, mesh in meshes.items():
-        if mesh.count:
-            scene.add_geometry(mesh.build(), node_name=name, geom_name=name)
+        if isinstance(mesh, Panes):
+            if not mesh.corners:
+                continue
+            part = dict(attributes=dict(POSITION=points(np.concatenate(mesh.corners))), mode=0)
+        elif mesh.count:
+            verts, faces, colors = mesh.build()
+            small = len(verts) < 65535
+            part = dict(attributes=dict(POSITION=points(verts), COLOR_0=store(colors, 5121, 'VEC4', 34962, normalized=True)),
+                        indices=store(faces.reshape(-1).astype('<u2' if small else '<u4'), 5123 if small else 5125, 'SCALAR', 34963))
+        else:
+            continue
+        nodes.append(dict(name=name, mesh=len(shapes)))
+        shapes.append(dict(name=name, primitives=[part]))
+    body = b''.join(chunks)
+    head = json.dumps(dict(
+        asset=dict(version='2.0', generator='bake_bend_tiles.py'), scene=0, scenes=[dict(nodes=list(range(len(nodes))))],
+        nodes=nodes, meshes=shapes, accessors=accessors, bufferViews=views, buffers=[dict(byteLength=len(body))]),
+        separators=(',', ':')).encode()
+    head += b' ' * (-len(head) % 4)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(scene.export(file_type='glb'))
+    path.write_bytes(struct.pack('<4sII', b'glTF', 2, 28 + len(head) + len(body)) + struct.pack('<I4s', len(head), b'JSON') + head
+                     + struct.pack('<I4s', len(body), b'BIN\0') + body)
 
 
 def polygons(geometry):
@@ -173,8 +224,8 @@ def polygons(geometry):
     return [g for g in getattr(geometry, 'geoms', []) for g in polygons(g)]
 
 
-def add_flat(mesh, geometry, y, color):
-    """Triangulates polygons in the x/z plane, facing up."""
+def add_flat(mesh, geometry, y, color, alpha=1.0):
+    """Triangulates polygons in the x/z plane, facing up. `alpha` may be worked out from the (n, 2) points."""
     for poly in polygons(geometry):
         if poly.area < 0.05:
             continue
@@ -186,17 +237,19 @@ def add_flat(mesh, geometry, y, color):
         up = (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]) - (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) > 0
         ring = np.where(up[:, None, None], ring, ring[:, ::-1])
         points, index = np.unique(np.round(ring.reshape(-1, 2), 3), axis=0, return_inverse=True)
-        mesh.add(np.column_stack([points[:, 0], np.full(len(points), y), points[:, 1]]), index.reshape(-1, 3), color)
+        mesh.add(np.column_stack([points[:, 0], np.full(len(points), y), points[:, 1]]), index.reshape(-1, 3), color,
+                 alpha(points) if callable(alpha) else alpha)
 
 
-def add_area(mesh, geometry, height, color):
+def add_area(mesh, geometry, height, color, alpha=1.0):
     """Like add_flat, with the height and color worked out for each corner from its (n, 2) x/z points."""
     flat = Mesh()
     add_flat(flat, geometry, 0.0, WALL)
     for verts, faces, start in zip(flat.verts, flat.faces, np.cumsum([0] + [len(v) for v in flat.verts])):
         at = verts[:, [0, 2]]
         verts[:, 1] = height(at) if callable(height) else height
-        mesh.add(verts, faces - start, color(at) if callable(color) else color)
+        mesh.add(verts, faces - start, color(at) if callable(color) else color,
+                 alpha(at) if callable(alpha) else alpha)
 
 
 def add_sides(mesh, geometry, top, bottom, color, area, inward=False, where=None):
@@ -1059,10 +1112,10 @@ class Controls:
 
 
 class Tiles:
-    LAYERS = ('Ground', 'Surfaces', 'Water', 'Sidewalks', 'Roads', 'Markings', 'Buildings')
+    LAYERS = ('Ground', 'Surfaces', 'Water', 'Sidewalks', 'Roads', 'Markings', 'Buildings', 'Windows')
 
     def __init__(self, tiles):
-        self.meshes = {t: {name: Mesh() for name in self.LAYERS} for t in tiles}
+        self.meshes = {t: {name: Panes() if name == 'Windows' else Mesh() for name in self.LAYERS} for t in tiles}
 
     def at(self, x, z, layer):
         tile = self.meshes.get((math.floor(x / TILE), math.floor(z / TILE)))
@@ -1136,7 +1189,30 @@ def curb_ramps(roads, controls):
     return out
 
 
+def street_direction(roads):
+    """The way the nearest street runs, 0-1 for half a turn, so the game can score joints across the sidewalk."""
+    pieces, angles = [], []
+    for l in roads.links:
+        if l.main and l.highway not in FREEWAY:
+            flat = l.line[:, [0, 2]]
+            pieces.append(np.stack([flat[:-1], flat[1:]], 1))
+            d = np.diff(flat, axis=0)
+            angles.append(np.arctan2(d[:, 1], d[:, 0]) / np.pi % 1)
+    tree, angles = shapely.STRtree(shapely.linestrings(np.concatenate(pieces))), np.concatenate(angles)
+
+    def alpha(at):
+        point, piece = tree.query_nearest(shapely.points(at), max_distance=40, all_matches=False)
+        out = np.zeros(len(at))
+        out[point] = angles[piece]
+        return out
+    return alpha
+
+
 def bake_roads(tiles, roads, controls):
+    direction = street_direction(roads)
+    drives = [p for l in roads.links if l.tags.get('service') == 'driveway' for p in road_polygon(l)]
+    streets = [p for l in roads.links if l.tags.get('service') != 'driveway' for p in road_polygon(l)]
+    drive_tree, street_tree = shapely.STRtree(drives), shapely.STRtree(streets)
     main = [p for l in roads.links if l.main for p in road_polygon(l)]
     service = [p for l in roads.links if not l.main for p in road_polygon(l)]
     walks = [p for l in roads.links if l.main and l.highway not in FREEWAY for p in road_polygon(l, WALK_WIDTH)]
@@ -1157,14 +1233,21 @@ def bake_roads(tiles, roads, controls):
         walk = unary_union([walks[i] for i in walk_tree.query(wide)])
         walk = walk.buffer(3, quad_segs=3).buffer(-3, quad_segs=3).simplify(0.04).difference(road)
         asphalt[tx, tz] = road.intersection(area)
-        add_flat(meshes['Roads'], asphalt[tx, tz], 0.0, ASPHALT)
+        # Driveways are concrete, from the edge of the street in, with the flare where they meet it.
+        drive = unary_union([drives[i] for i in drive_tree.query(area)]).buffer(3.2, quad_segs=3)
+        drive = drive.difference(unary_union([streets[i] for i in street_tree.query(area)]).buffer(0.1, quad_segs=2)).intersection(asphalt[tx, tz])
+        drive = unary_union([g for g in polygons(drive) if g.area > 4])
+        add_flat(meshes['Roads'], asphalt[tx, tz].difference(drive), 0.0, ASPHALT)
+        add_flat(meshes['Roads'], drive, 0.0, LOT)
         walk = walk.intersection(area)
         paved[tx, tz] = unary_union([asphalt[tx, tz], walk, *(decks[i] for i in deck_tree.query(area))])
         for i in sorted(ramp_tree.query(area, predicate='intersects')):
             strip, rise = ramps[i]
-            add_area(meshes['Sidewalks'], walk.intersection(strip), rise, CONCRETE)
+            add_area(meshes['Sidewalks'], walk.intersection(strip), rise, SIDEWALK, direction)
             walk = walk.difference(strip)
-        add_flat(meshes['Sidewalks'], walk, CURB, CONCRETE)
+        lip = walk.intersection(road.buffer(CURB_LIP, quad_segs=2))
+        add_flat(meshes['Sidewalks'], walk.difference(lip), CURB, SIDEWALK, direction)
+        add_flat(meshes['Sidewalks'], lip, CURB, CURB_TOP, direction)
         add_sides(meshes['Sidewalks'], walk, CURB, -0.4, CURB_FACE, area)
     for link in roads.links:
         if raised(link):
@@ -1335,22 +1418,35 @@ def load_features(bbox):
     return list(zip(frame.drop(columns='geometry').to_dict('records'), shapes))
 
 
-def bake_ground(tiles, terrain, features, asphalt, paved):
-    land = [(LAND[k], g) for row, g in features if not tag(row, 'building')
+def land_use(features):
+    """(kind, shape), largest first, so small areas win over the large ones around them."""
+    land = [(k, g) for row, g in features if not tag(row, 'building')
             for k in (tag(row, 'leisure') or tag(row, 'landuse'),) if k in LAND]
-    land.sort(key=lambda item: -item[1].area)  # small areas win over the large ones around them
+    return sorted(land, key=lambda item: -item[1].area)
+
+
+def paved_lots(land, shapes, roads):
+    """Plazas and commercial lots: business land close to its buildings. The rest of it is vacant."""
+    south, north, west, east = DOWNTOWN
+    x, z = to_xz(np.array([south, north]), np.array([west, east]))
+    lots = box(min(x), min(z), max(x), max(z))
+    for kind, shape in land:
+        lots = lots.union(shape) if LAND[kind] == LOT else lots.difference(shape)
+    near = unary_union([s.buffer(LOT_REACH + 6, quad_segs=2) for s, _ in shapes]).buffer(-6, quad_segs=2)
+    verge = unary_union([p for l in roads.links if l.highway in FREEWAY for p in road_polygon(l, 10, only_flat=False)])
+    return lots.intersection(near).difference(verge).simplify(0.2)
+
+
+def bake_ground(tiles, terrain, features, asphalt, paved, land, lots):
     gx, gz = np.meshgrid(terrain.x, terrain.z)
     rng = np.random.default_rng(7)
     colors = np.tile(linear(SAGE), (gx.size, 1))
     points = shapely.points(gx.ravel(), gz.ravel())
-    for color, shape in land:
+    for kind, shape in land:
         shapely.prepare(shape)
-        colors[shapely.contains_properly(shape, points)] = linear(color)
-    south, north, west, east = DOWNTOWN
-    lat, lon = to_latlon(gx.ravel(), gz.ravel())
-    plaza = (lat > south) & (lat < north) & (lon > west) & (lon < east) & (colors == linear(SAGE)).all(axis=1)
-    colors[plaza] = linear('#a5a096')
-    colors[terrain.h.ravel() > 4] = linear('#958f64')
+        # Paved lots are drawn on top, with a clean edge.
+        colors[shapely.contains_properly(shape, points)] = linear(LAND[kind] if LAND[kind] != LOT else SAGE)
+    colors[terrain.h.ravel() > 4] = linear(SAGE)
     colors *= rng.uniform(0.88, 1.08, (gx.size, 1))
     colors = np.clip(colors, 0, 1).reshape(*gx.shape, 3)
 
@@ -1397,9 +1493,10 @@ def bake_ground(tiles, terrain, features, asphalt, paved):
         # The banks stop the car, except where a road crosses.
         shores[tx, tz] = [footprint(shapely.orient_polygons(g)) for g in polygons(wet.difference(paved[tx, tz].buffer(0.6)).simplify(0.4))
                           if g.area > 20]
-        here = [g for g in parking if g.intersects(area)]
-        if here:
-            add_flat(meshes['Surfaces'], unary_union(here).intersection(level).difference(unary_union([asphalt[tx, tz], wet])), -0.035, '#5d5e60')
+        cars = unary_union([g for g in parking if g.intersects(area)]).intersection(level).difference(unary_union([asphalt[tx, tz], wet]))
+        add_flat(meshes['Surfaces'], cars, -0.035, PARKING)
+        lot = lots.intersection(area).intersection(level).difference(unary_union([paved[tx, tz], wet, cars]))
+        add_flat(meshes['Surfaces'], unary_union([g for g in polygons(lot) if g.area > 3]), -0.035, LOT)
     return shores
 
 
@@ -1451,7 +1548,7 @@ def bake_buildings(tiles, terrain, features, roads):
     tree = shapely.STRtree([g for _, g in land])
     lanes = [p for l in roads.links if l.main for p in road_polygon(l, 0.5, only_flat=False)]
     lane_tree = shapely.STRtree(lanes)
-    count, footprints = 0, []
+    count, footprints, shapes = 0, [], []
     for row, shape in features:
         if tag(row, 'building') in (None, 'no'):
             continue
@@ -1465,13 +1562,15 @@ def bake_buildings(tiles, terrain, features, roads):
                 continue
             mesh = tiles.at(part.centroid.x, part.centroid.y, 'Buildings')
             if mesh:
+                panes = tiles.at(part.centroid.x, part.centroid.y, 'Windows')
                 style, height, rng = classify(row, part, land, tree)
-                add_building(mesh, shapely.orient_polygons(part), style, height, rng, terrain)
+                add_building(mesh, panes, shapely.orient_polygons(part), style, height, rng, terrain)
                 count += 1
+                shapes.append((part, style))
                 # Open canopies can be driven under, so they are not solid.
                 if tag(row, 'building') != 'roof':
                     footprints.append(footprint(part))
-    return count, footprints
+    return count, footprints, shapes
 
 
 def footprint(shape):
@@ -1481,13 +1580,13 @@ def footprint(shape):
             for ring in [shape.exterior, *shape.interiors]]
 
 
-def add_walls(mesh, ring, low, high, color):
+def add_walls(mesh, ring, low, high, color, alpha=PLAIN):
     """`ring` runs counterclockwise in x/z, which is clockwise seen from above."""
     for p, q in zip(ring, np.roll(ring, -1, axis=0)):
-        mesh.quad((p[0], low, p[1]), (p[0], high, p[1]), (q[0], high, q[1]), (q[0], low, q[1]), color)
+        mesh.quad((p[0], low, p[1]), (p[0], high, p[1]), (q[0], high, q[1]), (q[0], low, q[1]), color, alpha)
 
 
-def add_windows(mesh, ring, low, high, spacing, width):
+def add_windows(panes, ring, low, high, spacing, width):
     """Evenly spaced panes just proud of each wall."""
     for p, q in zip(ring, np.roll(ring, -1, axis=0)):
         length = math.dist(p, q)
@@ -1496,13 +1595,12 @@ def add_windows(mesh, ring, low, high, spacing, width):
             continue
         d = (q - p) / length
         out = np.array([d[1], -d[0]]) * 0.06
-        for i in range(count):
-            middle = p + d * length * (i + 0.5) / count + out
-            a, b = middle - d * width / 2, middle + d * width / 2
-            mesh.quad((a[0], low, a[1]), (a[0], high, a[1]), (b[0], high, b[1]), (b[0], low, b[1]), GLASS)
+        middle = p + d * length * ((np.arange(count) + 0.5) / count)[:, None] + out
+        a, b = middle - d * width / 2, middle + d * width / 2
+        panes.add(np.column_stack([a[:, 0], np.full(count, low), a[:, 1]]), np.column_stack([b[:, 0], np.full(count, high), b[:, 1]]))
 
 
-def add_building(mesh, shape, style, height, rng, terrain):
+def add_building(mesh, panes, shape, style, height, rng, terrain):
     rings = [np.array(r.coords)[:-1] for r in [shape.exterior, *shape.interiors]]
     ground = terrain.at(rings[0][:, 0], rings[0][:, 1])
     floor, top = float(ground.min()) - 0.3, float(np.median(ground)) + height
@@ -1516,28 +1614,34 @@ def add_building(mesh, shape, style, height, rng, terrain):
     color = rng.choice(palette)
     roof = rng.choice(ROOFS)
     base = float(np.median(ground))
+    skin = {'house': LAP, 'shed': LAP, 'apartments': LAP, 'brick': BRICKS}.get(style, PLAIN)
     trim = top - 0.45 if style == 'brick' else top
     for ring in rings:
-        add_walls(mesh, ring, floor, trim, color)
+        add_walls(mesh, ring, floor, trim, color, skin)
         if style == 'brick':
             add_walls(mesh, ring, trim, top, '#6a4a35')
         if style in ('brick', 'shop') and height > 4:
-            add_windows(mesh, ring, base + 0.5, base + 2.9, 4.5, 3.6)
+            add_windows(panes, ring, base + 0.5, base + 2.9, 4.5, 3.6)
             level = base + 4.2
             while level + 1.6 < top - 0.9:
-                add_windows(mesh, ring, level, level + 1.5, 3.0, 1.3)
+                add_windows(panes, ring, level, level + 1.5, 3.0, 1.3)
                 level += 3.2
         elif style in ('apartments', 'civic'):
             level = base + 1.0
             while level + 1.3 < top - 0.3:
-                add_windows(mesh, ring, level, level + 1.3, 4.0, 1.6)
+                add_windows(panes, ring, level, level + 1.3, 4.0, 1.6)
                 level += 3.1
-    if style in ('house', 'shed') and add_gable(mesh, shape, top, color, roof):
+        elif style == 'house' and shape.area > 60:
+            level = base + 1.0
+            while level + 1.2 < top - 0.3:
+                add_windows(panes, ring, level, level + 1.2, 3.8, 1.4)
+                level += 2.7
+    if style in ('house', 'shed') and add_gable(mesh, shape, top, color, roof, skin):
         return
     add_flat(mesh, shape, top, roof if style != 'warehouse' else '#9a9c9b')
 
 
-def add_gable(mesh, shape, top, color, roof):
+def add_gable(mesh, shape, top, color, roof, skin):
     """Pitched roof over the building's bounding rectangle. False if the shape is too irregular."""
     rect = shape.minimum_rotated_rectangle
     if rect.geom_type != 'Polygon' or shape.area < rect.area * 0.62:
@@ -1554,12 +1658,144 @@ def add_gable(mesh, shape, top, color, roof):
     at = lambda p, y: (p[0], y, p[1])
     r0, r1 = at((a + d) / 2, top + rise), at((b + c) / 2, top + rise)
     low = top - 0.15
-    mesh.quad(at(a, low), r0, r1, at(b, low), roof)
-    mesh.quad(at(c, low), r1, r0, at(d, low), roof)
-    mesh.add([at(d, low), r0, at(a, low)], [[0, 1, 2]], color)
-    mesh.add([at(b, low), r1, at(c, low)], [[0, 1, 2]], color)
+    mesh.quad(at(a, low), r0, r1, at(b, low), roof, SHINGLE)
+    mesh.quad(at(c, low), r1, r0, at(d, low), roof, SHINGLE)
+    mesh.add([at(d, low), r0, at(a, low)], [[0, 1, 2]], color, skin)
+    mesh.add([at(b, low), r1, at(c, low)], [[0, 1, 2]], color, skin)
     mesh.quad(at(d, low), at(a, low), at(b, low), at(c, low), roof)
     return True
+
+
+# ---------------------------------------------------------------- trees and shrubs
+
+PINE, LEAFY, SHRUB = 0, 1, 2
+# Meters tall, and how far the branches reach as a share of that. Must match the shapes in src/world/FoliageManager.ts.
+HEIGHTS = {PINE: (11.0, 21.0), LEAFY: (4.6, 7.4), SHRUB: (0.7, 1.4)}
+SPREAD = {PINE: 0.19, LEAFY: 0.36, SHRUB: 0.75}
+PINE_SETBACK = 8.0  # keeps tall pines from hiding the street from the planning camera above
+CORNER = 9.0  # past the far edge of the sidewalk at an intersection, kept open so drivers can see
+FREEWAY_CLEAR = 9.0
+
+
+def distance_to(shapes):
+    """Measures how far points are from the nearest shape. Past 30 m counts as infinitely far, which keeps it quick."""
+    tree = shapely.STRtree(shapes)
+
+    def measure(points):
+        out = np.full(len(points), np.inf)
+        if len(shapes) and len(points):
+            (at, _), gap = tree.query_nearest(points, max_distance=30, return_distance=True, all_matches=False)
+            out[at] = gap
+        return out
+    return measure
+
+
+def plant(names, terrain, features, roads, controls, land, lots, shapes):
+    """Places trees and shrubs. Branches included, none touches a road, sidewalk, parking lot, building or water."""
+    rng = np.random.default_rng(23)
+    spots = []  # arrays of x, z, kind, in the order they get to claim their ground
+
+    def offer(xz, kind):
+        xz = np.asarray(xz, float).reshape(-1, 2)
+        spots.append(np.column_stack([xz, np.broadcast_to(kind, len(xz))]))
+
+    def scatter(shape, spacing, chance):
+        """A shaken-up grid over an area."""
+        x0, z0, x1, z1 = shape.bounds
+        gx, gz = np.meshgrid(np.arange(x0, x1, spacing), np.arange(z0, z1, spacing))
+        xz = np.column_stack([gx.ravel(), gz.ravel()]) + rng.uniform(0, spacing * 0.9, (gx.size, 2))
+        xz = xz[rng.random(len(xz)) < chance]
+        shapely.prepare(shape)
+        return xz[shapely.contains_properly(shape, shapely.points(xz))]
+
+    def mix(count, pine, leafy=0.0):
+        roll = rng.random(count)
+        return np.where(roll < pine, PINE, np.where(roll < pine + leafy, LEAFY, SHRUB))
+
+    area = unary_union([box(tx * TILE, tz * TILE, (tx + 1) * TILE, (tz + 1) * TILE) for tx, tz in names])
+    # Street trees, just behind the sidewalk.
+    for l in roads.links:
+        if not l.main or l.highway in FREEWAY or l.ring or raised(l) or l.length < 30:
+            continue
+        for edge, out in ((l.lo, -1), (l.hi, 1)):
+            row = offset(l.line, edge + out * (WALK_WIDTH + 3.0))
+            total = along(row)[-1]
+            s = np.arange(6 + rng.uniform(0, 8), total, 15.0)
+            s = s + rng.uniform(-3, 3, len(s))
+            s = s[rng.random(len(s)) < 0.72]
+            offer(np.column_stack([np.interp(s, along(row), row[:, k]) for k in (0, 2)]), LEAFY)
+    parks = [g for k, g in land if k in ('park', 'grass', 'recreation_ground', 'cemetery')]
+    for shape in parks:
+        xz = scatter(shape, 10.5, 0.8)
+        offer(xz, mix(len(xz), 0.6, 0.25))
+    # Around each house: a tree or two out in the yard, and shrubs along the walls.
+    for shape, style in shapes:
+        if style not in ('house', 'apartments'):
+            continue
+        for low, high, count, kinds in ((3.0, 10.0, 3, (0.45, 0.55)), (1.3, 1.9, 3, (0.0, 0.0))):
+            ring = shape.buffer(rng.uniform(low, high)).exterior
+            xz = shapely.get_coordinates(shapely.line_interpolate_point(ring, rng.random(count), normalized=True))
+            offer(xz, mix(count, *kinds))
+    x, z = np.meshgrid(terrain.x, terrain.z)
+    butte = unary_union([box(a - GRID / 2, b - GRID / 2, a + GRID / 2, b + GRID / 2)
+                         for a, b in np.column_stack([x.ravel(), z.ravel()])[terrain.h.ravel() > 4]])
+    xz = scatter(butte, 11.0, 0.75)
+    offer(xz, mix(len(xz), 0.42))
+    # Vacant ground: sagebrush, with a pine here and there.
+    xz = scatter(area, 15.0, 0.55)
+    offer(xz, mix(len(xz), 0.3))
+
+    found = np.concatenate(spots)
+    found = found[shapely.contains(area, shapely.points(found[:, :2]))]
+    kind = found[:, 2].astype(int)
+    points = shapely.points(found[:, :2])
+    low, high = np.array([HEIGHTS[k] for k in (PINE, LEAFY, SHRUB)]).T
+    tall = low[kind] + (high - low)[kind] * rng.random(len(found)) ** 1.3
+    spread = np.array([SPREAD[k] for k in (PINE, LEAFY, SHRUB)])[kind]
+    main = [l for l in roads.links if l.main]
+    streets = distance_to([p for l in main for p in road_polygon(l, only_flat=False)])(points)
+    solid = [distance_to(group)(points) for group in (
+        [p for l in roads.links for p in road_polygon(l, only_flat=False)],
+        [g for row, g in features if tag(row, 'amenity') == 'parking' or tag(row, 'leisure') == 'pitch'
+         or tag(row, 'natural') == 'water' or tag(row, 'waterway') == 'riverbank'],
+        [s for s, _ in shapes])]
+    walks = distance_to([p for l in main if l.highway not in FREEWAY for p in road_polygon(l, WALK_WIDTH, only_flat=False)])(points)
+    freeway = distance_to([p for l in main if l.highway in FREEWAY for p in road_polygon(l, only_flat=False)])(points)
+    ends = defaultdict(list)
+    for l in main:
+        ends[l.u].append((l, 'u'))
+        ends[l.v].append((l, 'v'))
+    corners = [shapely.Point(l[0][0].line[0 if l[0][1] == 'u' else -1, [0, 2]]).buffer(max(e.reach for e, _ in l) * 1.2 + WALK_WIDTH + CORNER)
+               for l in ends.values() if len(l) > 2]
+    corners += [shapely.Point(c['center']).buffer(18) for c in controls.controls]
+    corner = distance_to(corners)(points)
+    shapely.prepare(lots)
+    on_lot = shapely.contains(lots, points)
+
+    room = np.minimum.reduce(solid) - 0.3
+    # A tree too big for its spot is cut down to size, if that is still a tree.
+    tall = np.where(tall * spread > room, room / spread, tall)
+    ok = (tall >= low[kind]) & (freeway > FREEWAY_CLEAR) & (corner > 0) & (walks > np.where(kind == LEAFY, 0.6, tall * spread))
+    ok &= (kind != PINE) | (streets > PINE_SETBACK)
+    ok &= ~on_lot | (kind == LEAFY)  # planters only
+
+    # First come, first served.
+    taken = defaultdict(list)
+    out = {t: [] for t in names}
+    counts = [0, 0, 0]
+    for i in np.flatnonzero(ok):
+        px, pz = found[i, :2]
+        reach = tall[i] * spread[i]
+        cell = (int(px // 8), int(pz // 8))
+        near = (o for a in (-1, 0, 1) for b in (-1, 0, 1) for o in taken[cell[0] + a, cell[1] + b])
+        if any(math.hypot(px - ox, pz - oz) < (reach + other) * 0.85 for ox, oz, other in near):
+            continue
+        taken[cell].append((px, pz, reach))
+        y = float(terrain.at(np.array([px]), np.array([pz]))[0])
+        out[math.floor(px / TILE), math.floor(pz / TILE)] += [int(kind[i]), round(px, 1), round(y, 1), round(pz, 1), round(float(tall[i]), 1)]
+        counts[kind[i]] += 1
+    print(f'  {counts[PINE]} pines, {counts[LEAFY]} leafy trees, {counts[SHRUB]} shrubs')
+    return out
 
 
 # ---------------------------------------------------------------- nav files
@@ -1620,9 +1856,9 @@ def nav_approach(control, a, index):
     return out
 
 
-def write_nav(tiles, terrain, roads, controls, footprints, shores):
+def write_nav(tiles, terrain, roads, controls, footprints, shores, plants):
     owner = lambda p: (math.floor(p[0] / TILE), math.floor(p[1] / TILE))
-    data = {t: dict(version=1, tile=list(t), links=[], controls=[], crosswalks=[], signalZones=[], buildings=[], water=shores[t])
+    data = {t: dict(version=1, tile=list(t), links=[], controls=[], crosswalks=[], signalZones=[], buildings=[], water=shores[t], plants=plants[t])
             for t in tiles}
     for rings in footprints:
         outer = rings[0]
@@ -1792,15 +2028,18 @@ def bake_tiles():
     tiles = Tiles(names)
     asphalt, paved = bake_roads(tiles, roads, controls)
     bake_markings(tiles, roads, controls)
-    shores = bake_ground(tiles, terrain, features, asphalt, paved)
-    buildings, footprints = bake_buildings(tiles, terrain, features, roads)
+    buildings, footprints, shapes = bake_buildings(tiles, terrain, features, roads)
+    land = land_use(features)
+    lots = paved_lots(land, shapes, roads)
+    shores = bake_ground(tiles, terrain, features, asphalt, paved, land, lots)
+    plants = plant(names, terrain, features, roads, controls, land, lots, shapes)
 
     TILE_DIR.mkdir(parents=True, exist_ok=True)
     for old in TILE_DIR.glob('tile_*'):
         old.unlink()
     for (tx, tz), meshes in tiles.meshes.items():
         export_glb(meshes, TILE_DIR / f'tile_{tx}_{tz}.glb')
-    write_nav(names, terrain, roads, controls, footprints, shores)
+    write_nav(names, terrain, roads, controls, footprints, shores, plants)
     manifest = dict(
         version=1, tileSize=TILE, origin=dict(lat=ORIGIN[0], lon=ORIGIN[1]), bounds=BOUNDS, tiles=names,
         spawn=find_spawn(roads, controls),

@@ -1,6 +1,8 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { addWallCoords, buildingMaterial, windowGeometry, windowMaterial } from './BuildingMaterials.ts'
 import { waterMaterial } from './environment.ts'
+import { grassMaterial, lotMaterial, sidewalkMaterial } from './groundMaterials.ts'
 import type { TileManifest, TileNav } from './navTypes.ts'
 
 const FOLDER = 'tiles/'
@@ -13,20 +15,20 @@ const RETRY_MS = 5000
 /** Tallest step the car can climb; surfaces higher than this are bridges overhead. */
 const MAX_STEP = 1.2
 
-const roadPaint = (offset: number) => new THREE.MeshLambertMaterial({
-  vertexColors: true, flatShading: true, polygonOffset: offset !== 0, polygonOffsetFactor: offset, polygonOffsetUnits: offset,
-})
 /** Stacked layers sit centimeters apart, so depth offsets stop them flickering in the distance. */
+const lifted = (offset: number) => ({ polygonOffset: offset !== 0, polygonOffsetFactor: offset, polygonOffsetUnits: offset })
+const roadPaint = (offset: number) => new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, ...lifted(offset) })
 /** Seconds, for the ripples on the river. */
 const rippleTime = { value: 0 }
 const LAYERS: Record<string, { material: THREE.Material; casts: boolean }> = {
-  Ground: { material: roadPaint(6), casts: false },
-  Surfaces: { material: roadPaint(3), casts: false },
+  Ground: { material: grassMaterial({ vertexColors: true, ...lifted(6) }), casts: false },
+  Surfaces: { material: lotMaterial({ vertexColors: true, ...lifted(3) }), casts: false },
   Water: { material: waterMaterial(rippleTime), casts: false },
-  Sidewalks: { material: roadPaint(0), casts: false },
+  Sidewalks: { material: sidewalkMaterial({ vertexColors: true }), casts: false },
   Roads: { material: roadPaint(0), casts: true },
   Markings: { material: roadPaint(-3), casts: false },
-  Buildings: { material: roadPaint(0), casts: true },
+  Buildings: { material: buildingMaterial({}), casts: true },
+  Windows: { material: windowMaterial(lifted(-1)), casts: false },
 }
 
 interface Tile {
@@ -58,7 +60,7 @@ export class TileStreamer {
     // Bare ground past the edge of the baked map.
     this.backdrop = new THREE.Mesh(
       new THREE.PlaneGeometry(2400, 2400).rotateX(-Math.PI / 2),
-      new THREE.MeshLambertMaterial({ color: 0xa29a76, polygonOffset: true, polygonOffsetFactor: 8, polygonOffsetUnits: 8 }),
+      grassMaterial({ color: 0x5a7044, ...lifted(8) }),
     )
     // Below the river, which is cut into the ground.
     this.backdrop.position.y = -1
@@ -308,11 +310,20 @@ async function fetchJson<T>(name: string): Promise<T> {
 
 /** Swaps in the shared materials and sets up shadows. */
 function prepare(scene: THREE.Object3D): void {
+  const panes = scene.getObjectByName('Windows')
+  if (panes instanceof THREE.Points) {
+    const windows = new THREE.Mesh(windowGeometry(panes.geometry.attributes.position), panes.material)
+    windows.name = 'Windows'
+    panes.geometry.dispose()
+    panes.removeFromParent()
+    scene.add(windows)
+  }
   scene.traverse((object) => {
     if (!(object instanceof THREE.Mesh)) return
     const layer = LAYERS[object.name] ?? LAYERS.Buildings
     ;(object.material as THREE.Material).dispose()
     object.material = layer.material
+    if (object.name === 'Buildings') addWallCoords(object.geometry)
     object.castShadow = layer.casts
     object.receiveShadow = true
     object.matrixAutoUpdate = false

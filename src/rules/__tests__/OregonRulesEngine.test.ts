@@ -35,7 +35,7 @@ function town(control: Partial<NavControl> | null, crossOneWay = false): TileNav
     links: ['south'], points: [[0, 0, -38.48], [0, 0, -8]],
   }
   return {
-    version: 1, tile: [0, 0], crosswalks: [], buildings: [], water: [], terrain: null, signalZones: [zone],
+    version: 1, tile: [0, 0], crosswalks: [], buildings: [], water: [], plants: [], terrain: null, signalZones: [zone],
     links: [
       link('south', [0, 0, -200], [0, 0, 0], {
         lanesSource: 'osm', edges: [-3.5, 7],

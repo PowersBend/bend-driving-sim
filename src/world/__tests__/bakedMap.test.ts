@@ -14,6 +14,83 @@ function inside(ring: number[], x: number, z: number): boolean {
   return odd
 }
 
+/** Squared distance from a point to a segment, and which side: positive is right of a to b. */
+function toSegment(x: number, z: number, a: readonly number[], b: readonly number[]): { gap: number; right: number } {
+  const [dx, dz] = [b[0] - a[0], b[1] - a[1]]
+  const t = Math.max(0, Math.min(1, ((x - a[0]) * dx + (z - a[1]) * dz) / (dx * dx + dz * dz || 1)))
+  const gap = Math.hypot(x - a[0] - t * dx, z - a[1] - t * dz)
+  return { gap, right: (z - a[1]) * dx - (x - a[0]) * dz > 0 ? gap : -gap }
+}
+
+/** Files items under every 50 m square they reach, to keep the searches short. */
+class Squares<T> {
+  private squares = new Map<string, T[]>()
+
+  add(item: T, x0: number, z0: number, x1: number, z1: number): void {
+    for (let i = Math.floor(x0 / 50); i <= Math.floor(x1 / 50); i++) {
+      for (let j = Math.floor(z0 / 50); j <= Math.floor(z1 / 50); j++) {
+        const id = `${i}_${j}`
+        const list = this.squares.get(id)
+        if (list) list.push(item)
+        else this.squares.set(id, [item])
+      }
+    }
+  }
+
+  at(x: number, z: number): readonly T[] {
+    return this.squares.get(`${Math.floor(x / 50)}_${Math.floor(z / 50)}`) ?? []
+  }
+}
+
+describe('trees and shrubs', () => {
+  /** How far branches reach, as a share of height. */
+  const REACH = [0.19, 0.36, 0.75]
+  const plants = tiles.flatMap(({ plants }) => Array.from({ length: plants.length / 5 }, (_, i) => {
+    const [kind, x, , z, height] = plants.slice(i * 5, i * 5 + 5)
+    return { kind, x, z, reach: height * REACH[kind] }
+  }))
+  const describeAll = (bad: typeof plants) => bad.slice(0, 5).map(({ kind, x, z }) => `kind ${kind} at ${x}, ${z}`)
+
+  it('has plenty of each kind', () => {
+    for (const kind of [0, 1, 2]) expect(plants.filter((p) => p.kind === kind).length).toBeGreaterThan(5000)
+  })
+
+  it('keeps every branch off the roads and driveways', () => {
+    const roads = new Squares<{ a: number[]; b: number[]; edges: readonly number[] }>()
+    for (const link of new Map(tiles.flatMap((t) => t.links).map((l) => [l.id, l])).values()) {
+      const wide = Math.max(-link.edges[0], link.edges[1]) + 8
+      for (let i = 1; i < link.centerline.length; i++) {
+        const [a, b] = [link.centerline[i - 1], link.centerline[i]].map(([x, , z]) => [x, z])
+        roads.add({ a, b, edges: link.edges }, Math.min(a[0], b[0]) - wide, Math.min(a[1], b[1]) - wide, Math.max(a[0], b[0]) + wide, Math.max(a[1], b[1]) + wide)
+      }
+    }
+    expect(describeAll(plants.filter(({ x, z, reach }) => roads.at(x, z).some(({ a, b, edges }) => {
+      const { gap, right } = toSegment(x, z, a, b)
+      return gap < (right > 0 ? edges[1] : -edges[0]) + reach
+    })))).toEqual([])
+  })
+
+  it('keeps them out of buildings and water', () => {
+    const solid = new Squares<number[][]>()
+    for (const rings of tiles.flatMap((t) => [...t.buildings, ...t.water])) {
+      const xs = rings[0].filter((_, i) => i % 2 === 0)
+      const zs = rings[0].filter((_, i) => i % 2 === 1)
+      solid.add(rings, Math.min(...xs), Math.min(...zs), Math.max(...xs), Math.max(...zs))
+    }
+    expect(describeAll(plants.filter(({ x, z }) => solid.at(x, z).some(([outer, ...holes]) =>
+      inside(outer, x, z) && !holes.some((hole) => inside(hole, x, z)))))).toEqual([])
+  })
+
+  it('leaves signs, signals and corners in plain view', () => {
+    const open = new Squares<{ x: number; z: number; clear: number }>()
+    for (const control of tiles.flatMap((t) => t.controls)) {
+      const spots = [{ at: control.position, clear: 17 }, ...control.approaches.map((a) => ({ at: a.post, clear: 1.5 }))]
+      for (const { at: [x, , z], clear } of spots) open.add({ x, z, clear }, x - clear, z - clear, x + clear, z + clear)
+    }
+    expect(describeAll(plants.filter((p) => open.at(p.x, p.z).some(({ x, z, clear }) => Math.hypot(p.x - x, p.z - z) < clear)))).toEqual([])
+  })
+})
+
 describe('the baked map', () => {
   const water = tiles.flatMap((t) => t.water)
   const wet = (x: number, z: number) => water.some(([outer, ...holes]) => inside(outer, x, z) && !holes.some((h) => inside(h, x, z)))

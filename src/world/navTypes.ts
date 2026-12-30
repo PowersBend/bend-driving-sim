@@ -128,6 +128,8 @@ export interface TileNav {
   buildings: NavBuilding[]
   /** Open water, in the same form, leaving out where roads cross it. */
   water: NavBuilding[]
+  /** Trees and shrubs, 5 numbers each: kind (0 ponderosa, 1 leafy tree, 2 shrub), x, y, z, height. */
+  plants: number[]
   /** Ground heights in rows from north to south, (cells + 1) per side. Null means flat at 0. */
   terrain: { cells: number; heights: number[] } | null
 }
