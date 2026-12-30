@@ -29,7 +29,7 @@ modes/TextbookDriverAI --DriveInput--> its own VehiclePhysics
 | `src/world/TileStreamer.ts` | Stage 3 | Loads the 3x3 tiles around the car; answers ground-height queries |
 | `scripts/build_traffic_fleet.py` | Stage 7B | Blender script that builds `public/models/traffic/` |
 | `src/world/FoliageManager.ts` | Stage 8B | Ponderosas, street trees and shrubs, instanced: simple ones by block, detailed ones near the camera |
-| `src/world/BuildingMaterials.ts` | Stage 8B | Painted brick, siding, shingles and reflective windows |
+| `src/world/BuildingMaterials.ts` | Stage 8B | Painted brick, stucco, basalt, cedar, siding, shingles and reflective windows |
 | `src/world/groundMaterials.ts` | Stage 8B | Painted grass, sidewalk joints and lot concrete |
 | `src/world/environment.ts` | Stage 7B | Sky picture for reflections, and the river's rippling material |
 | `src/world/streetSigns.ts` | Stage 7B | Street-name blades: one shared picture, one mesh |
@@ -92,7 +92,8 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - **Tile meshes:** `Ground`, `Surfaces`, `Water`, `Sidewalks`, `Roads`, `Markings`, `Buildings` and `Windows`. `TileStreamer` gives them shared materials.
 - **Vertex colors:** all but `Windows` have them. The alpha is never transparency: on buildings it is the wall material (`SURFACES` in `BuildingMaterials.ts`), and on sidewalks the way the street runs, so joints cross it.
 - **Windows** are stored as two opposite corners each and become rectangles on loading, to keep the tiles small.
-- **Ground colors:** sidewalks are gray; plazas, commercial lots and driveways are pale concrete; parking lots are asphalt. Business land more than about 14 m from a building is left as vacant grass.
+- **Ground colors:** sidewalks are gray with a raised pale border along the back; building lots, alleys and parking are dark weathered asphalt; driveways are pale concrete, so they do not blend into the street. Street trees in lots stand in squares of grass. Business land more than about 14 m from a building is left as vacant grass.
+- **Downtown buildings:** `Facade` in the baker. Floors (1 to 3 unless mapped), finish, roofline and shop fronts are picked at random from the map id, so a rebake gives the same street. Neighbors never share a color. Only walls that face a street with nothing in between get shops; awnings hang 2.55 m up or higher and are not solid, and neither set-back entries nor awnings change the collision outline.
 - **Nav files:** a link appears whole in every tile it touches, so merge tiles by link `id`. Controls, crosswalks, signal zones and building outlines appear once.
 - **Sidewalks** stand 0.15 m above the road, stop at driveways and slope down to every crosswalk. `TileStreamer.heightAt` reads their triangles, so tires and feet meet what is drawn.
 - **Plants** are placed by `plant()` in the baker and listed in the nav files. Branches never reach a road, sidewalk, building or water. Corners stay open, and pines stand 8 m back from streets so they do not hide them from the planning camera. They are scenery: a car passes through.
@@ -161,7 +162,7 @@ Filmic (ACES) tone mapping with soft shadows. `environment.ts` paints one sky, w
 ## Hosting and offline use
 - Pushing to `main` runs `.github/workflows/deploy.yml`: tests, build, then GitHub Pages. The repo's Pages source must be set to GitHub Actions.
 - `vite.config.ts` takes the base path from the repo name in the workflow, and uses a relative one elsewhere.
-- The service worker caches every model and tile, about 38 MB, on the first visit. A new version takes over once every open copy is closed, so a tester who sees an old one should close the app and open it again.
+- The service worker caches every model and tile, about 42 MB, on the first visit. A new version takes over once every open copy is closed, so a tester who sees an old one should close the app and open it again.
 - `npm run dev` has no service worker. Use `npm run build` and `npm run preview` to try offline use.
 
 ## Planned systems
@@ -178,5 +179,6 @@ Filmic (ACES) tone mapping with soft shadows. `environment.ts` paints one sky, w
    **Stage 7B:** closer tutorial camera, approach memory, sculpted traffic and people, street signs, curbs, the river, and lighting.
    **Stage 8A, beta:** click-the-car drawing, closer lessons in plain English, one-piece tail lamps, offline app and GitHub Pages.
    **Stage 8B:** grass, trees, sidewalk and lot contrast, and building textures.
+   **Stage 8C:** downtown building variety, storefronts and awnings, sidewalk borders, and weathered lots.
 8. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
 9. **Release:** after the beta.

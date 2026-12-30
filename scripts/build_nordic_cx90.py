@@ -52,7 +52,8 @@ OBJECT_NAMES = [
     "Signal_Left_F", "Signal_Left_R", "Signal_Right_F", "Signal_Right_R",
 ]
 # Parented to Cockpit_Interior, so they lean with the car.
-CHILD_NAMES = ["Dash_GPS_Screen"] + (["Dash_Mascot"] if INCLUDE_MASCOT else [])
+# Cabin_Fittings is the front seats and sun visors, which the game hides from the driver's own eye.
+CHILD_NAMES = ["Dash_GPS_Screen"] + (["Dash_Mascot"] if INCLUDE_MASCOT else []) + ["Cabin_Fittings"]
 DECAL_NAME = "Decal_Student_Driver"  # Parented to Car_Body.
 
 # name: (sRGB hex, metallic, roughness, alpha, double-sided)
@@ -845,6 +846,8 @@ def build_interior(collection):
     driver_x, wheel_f, wheel_z = STEERING_PIVOT
     wheel_z -= CABIN_LIFT
     cabin.lift = CABIN_LIFT
+    fittings = MeshBuilder("Cabin_Fittings")
+    fittings.lift = CABIN_LIFT
 
     # Dashboard cowl. Its top stays below the driver's line of sight to the hood.
     sections = []
@@ -942,19 +945,19 @@ def build_interior(collection):
     cabin.add(box((driver_x + 0.0, 0.84, 0.50), (0.110, 0.02, 0.065), tilt=-0.45), accent)
 
     # Front seats and a simple second row.
-    def seat(x, f, width):
-        cabin.add(box((x, f, 0.535), (width, 0.52, 0.15), 0.035, tilt=0.06), "Seat")
-        cabin.add(box((x, f, 0.415), (width * 0.85, 0.44, 0.12)), black)
-        cabin.add(box((x, f - 0.325, 0.865), (width * 0.96, 0.13, 0.62), 0.04, tilt=0.20), "Seat")
+    def seat(into, x, f, width):
+        into.add(box((x, f, 0.535), (width, 0.52, 0.15), 0.035, tilt=0.06), "Seat")
+        into.add(box((x, f, 0.415), (width * 0.85, 0.44, 0.12)), black)
+        into.add(box((x, f - 0.325, 0.865), (width * 0.96, 0.13, 0.62), 0.04, tilt=0.20), "Seat")
 
     for side in (1, -1):
-        seat(side * driver_x, -0.17, 0.50)
+        seat(fittings, side * driver_x, -0.17, 0.50)
         for edge in (1, -1):
-            cabin.add(box((side * driver_x + edge * 0.215, -0.445, 0.86), (0.065, 0.12, 0.46), 0.025, tilt=0.20), "Seat")
-        cabin.add(box((side * driver_x, -0.585, 1.265), (0.27, 0.095, 0.165), 0.03, tilt=0.15), "Seat")
-        cabin.add(box((side * driver_x, -0.570, 1.170), (0.14, 0.02, 0.08), tilt=0.15), accent)
+            fittings.add(box((side * driver_x + edge * 0.200, -0.445, 0.86), (0.065, 0.12, 0.46), 0.025, tilt=0.20), "Seat")
+        fittings.add(box((side * driver_x, -0.585, 1.265), (0.27, 0.095, 0.165), 0.03, tilt=0.15), "Seat")
+        fittings.add(box((side * driver_x, -0.570, 1.170), (0.14, 0.02, 0.08), tilt=0.15), accent)
         cabin.add(box((side * 0.42, -1.555, 1.245), (0.25, 0.085, 0.14), 0.03, tilt=0.15), "Seat")
-    seat(0, -1.13, 1.30)
+    seat(cabin, 0, -1.13, 1.30)
 
     # Floor, cargo floor, door trim and tailgate trim hide the painted shell.
     cabin.add(box((0, 0, 0.33), (1.70, 2.03, 0.03)), charcoal)
@@ -992,8 +995,9 @@ def build_interior(collection):
                          lambda f: roof_edge_z(f) - 0.027, lift=-0.032, depth=0.02, columns=8, rows=1, back=False), black, mirror=True)
     ts = [-1, -0.7, -0.35, 0, 0.35, 0.7, 1]
     cabin.add(grid([[roof_point(v / 6, t, 0.030, 0.955) for t in ts] for v in range(7)]), black, away_from=(0, -0.8, 3))
+    fittings.lift = 0.0
     for side in (1, -1):
-        cabin.add(box((side * 0.33, 0.205, 1.706), (0.34, 0.12, 0.014), tilt=0.12), charcoal)
+        fittings.add(box((side * 0.33, 0.205, 1.706), (0.34, 0.12, 0.014), tilt=0.12), charcoal)
 
     # Covers behind the tail lamps and above the tailgate glass.
     corner = []
@@ -1010,7 +1014,10 @@ def build_interior(collection):
     cabin.add(rod((0, 0.43, 1.690), (0, 0.415, 1.640), 0.010, 6), black)
     cabin.add(box((0, 0.41, 1.625), (0.235, 0.030, 0.062), 0.010), black)
     cabin.add(box((0, 0.393, 1.625), (0.215, 0.004, 0.046)), accent)
-    return cabin.finish(collection)
+    cockpit = cabin.finish(collection)
+    extras = fittings.finish(collection)
+    extras.parent = cockpit
+    return cockpit, extras
 
 
 def build_gps_screen(collection, cockpit):
@@ -1255,7 +1262,7 @@ def validate(objects, children, decal, body_width):
         problems.append("Dash_GPS_Screen does not face the driver")
     # Dash items may cover the hood but not the road, so keep them under the sight line to the nose.
     nose = surface(0, top_z(TIP))
-    for o in children:
+    for o in children[:-1]:
         top = max((o.matrix_world @ v.co for v in o.data.vertices), key=lambda p: p.z)
         t = (-top.y - DRIVER_EYE[1]) / (nose[1] - DRIVER_EYE[1])
         limit = lerp(DRIVER_EYE[2], nose[2], t)
@@ -1310,7 +1317,8 @@ def main():
     bpy.context.scene.collection.children.link(collection)
 
     body, body_width = build_body(collection)
-    objects = [body, build_interior(collection), build_steering_wheel(collection)]
+    cockpit, fittings = build_interior(collection)
+    objects = [body, cockpit, build_steering_wheel(collection)]
     for name, side, front in (("Wheel_FL", 1, True), ("Wheel_FR", -1, True), ("Wheel_RL", 1, False), ("Wheel_RR", -1, False)):
         objects.append(build_wheel(collection, name, side, front))
     for name, side, front in (("Signal_Left_F", 1, True), ("Signal_Left_R", 1, False),
@@ -1319,6 +1327,7 @@ def main():
     children = [build_gps_screen(collection, objects[1])]
     if INCLUDE_MASCOT:
         children.append(build_mascot(collection, objects[1]))
+    children.append(fittings)
     decal = build_decal(collection, body)
     counts, size = validate(objects, children, decal, body_width)
 

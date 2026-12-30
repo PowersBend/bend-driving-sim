@@ -1,8 +1,8 @@
-/** Brick, lap siding, shingles and glass for the baked buildings. Everything is painted at startup; nothing is downloaded. */
+/** Brick, stucco, basalt, cedar, lap siding, shingles and glass for the baked buildings. Everything is painted at startup; nothing is downloaded. */
 import * as THREE from 'three'
 
-/** What the baker stores in a wall's vertex alpha. Must match PLAIN, BRICKS, LAP and SHINGLE in scripts/bake_bend_tiles.py. */
-export const SURFACES = { plain: 1, brick: 0.8, siding: 0.6, shingle: 0.4 }
+/** What the baker stores in a wall's vertex alpha. Must match PLAIN to CEDAR in scripts/bake_bend_tiles.py. */
+export const SURFACES = { plain: 1, stucco: 0.93, brick: 0.8, siding: 0.6, shingle: 0.4, basalt: 0.25, cedar: 0.1 }
 
 /** Meters covered by one repeat of the picture, across and up. */
 const REPEAT = 2.4
@@ -69,6 +69,67 @@ function paintWalls(): THREE.CanvasTexture {
   return texture
 }
 
+/** The other three. Red: basalt blocks, 0 in the joints. Green: vertical cedar boards. Blue: troweled stucco. */
+function paintStone(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = SIZE
+  const g = canvas.getContext('2d')!
+  let seed = 97
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+  const image = g.createImageData(SIZE, SIZE)
+  const pixels = image.data
+  // Soft bumps on a coarse grid that wraps around, smoothed between its points.
+  const bumps = (cells: number) => {
+    const grid = Array.from({ length: cells * cells }, random)
+    const ease = (t: number) => t * t * (3 - 2 * t)
+    return (x: number, y: number) => {
+      const [u, v] = [(x / SIZE) * cells, (y / SIZE) * cells]
+      const [i, j] = [Math.floor(u), Math.floor(v)]
+      const at = (a: number, b: number) => grid[((b + cells) % cells) * cells + ((a + cells) % cells)]
+      const [s, t] = [ease(u - i), ease(v - j)]
+      return (at(i, j) * (1 - s) + at(i + 1, j) * s) * (1 - t) + (at(i, j + 1) * (1 - s) + at(i + 1, j + 1) * s) * t
+    }
+  }
+  const [rough, fine, wide] = [bumps(32), bumps(96), bumps(7)]
+  // Courses of split stone in uneven heights, each block with its own width and shade.
+  const courses = [0, 62, 104, 178, 226, 300, 344, 420, 470, SIZE]
+  const stone = new Float32Array(SIZE * SIZE)
+  for (let c = 0; c < courses.length - 1; c++) {
+    const start = Math.floor(random() * 90)
+    for (let x = 0; x < SIZE;) {
+      const width = SIZE - x < 130 ? SIZE - x : 55 + Math.floor(random() * 70)
+      const shade = 0.5 + random() * 0.4
+      for (let y = courses[c]; y < courses[c + 1]; y++) {
+        for (let k = 0; k < width; k++) {
+          const rim = Math.min(k, width - 1 - k, y - courses[c], courses[c + 1] - 1 - y) + (rough(x + k, y) - 0.5) * 3
+          stone[y * SIZE + ((x + k + start) % SIZE)] = rim < 2 ? 0.05 : Math.min(1, shade + (rough(x + k, y) - 0.5) * 0.35 + (fine(x + k, y) - 0.5) * 0.25 + (rim < 5 ? -0.1 : 0))
+        }
+      }
+      x += width
+    }
+  }
+  const BOARDS = 16
+  const tones = Array.from({ length: BOARDS }, () => [0.62 + random() * 0.3, random() * 9])
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      const board = Math.floor((x * BOARDS) / SIZE)
+      const across = x - (board * SIZE) / BOARDS
+      const [tone, turn] = tones[board]
+      const grain = Math.sin(across * 0.9 + turn + Math.sin((y / SIZE) * Math.PI * 2 + turn) * 2.2) * 0.05
+      const i = (y * SIZE + x) * 4
+      pixels[i] = stone[y * SIZE + x] * 255
+      pixels[i + 1] = (across < 3 ? 0.18 : tone + grain + (fine(x, y) - 0.5) * 0.08) * 255
+      pixels[i + 2] = (0.5 + (wide(x, y) - 0.5) * 0.35 + (rough(x, y) - 0.5) * 0.2 + (fine(x, y) - 0.5) * 0.2) * 255
+      pixels[i + 3] = 255
+    }
+  }
+  g.putImageData(image, 0, 0)
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping
+  texture.anisotropy = 4
+  return texture
+}
+
 /**
  * Works out where the picture goes on each face, in meters from the face's first corner: along the wall and up it.
  * Done here instead of in the tiles, to keep them small.
@@ -106,18 +167,24 @@ export function addWallCoords(geometry: THREE.BufferGeometry): void {
 export function buildingMaterial(options: THREE.MeshLambertMaterialParameters): THREE.MeshLambertMaterial {
   const material = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, ...options })
   const walls = { value: paintWalls() }
+  const stone = { value: paintStone() }
   material.onBeforeCompile = (shader) => {
     shader.uniforms.walls = walls
+    shader.uniforms.stone = stone
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nattribute vec2 wall;\nvarying vec2 vWall;\nflat varying float vCode;')
       .replace('#include <begin_vertex>', `#include <begin_vertex>\nvWall = wall / ${REPEAT.toFixed(1)};\nvCode = color.a;`)
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vWall;\nflat varying float vCode;\nuniform sampler2D walls;')
+      .replace('#include <common>', '#include <common>\nvarying vec2 vWall;\nflat varying float vCode;\nuniform sampler2D walls;\nuniform sampler2D stone;')
       .replace('#include <color_fragment>', `#include <color_fragment>
         vec3 made = texture2D(walls, vWall).rgb;
-        if (vCode < 0.5) diffuseColor.rgb *= 0.45 + made.b * 0.8;
+        vec3 laid = texture2D(stone, vWall).rgb;
+        if (vCode < 0.17) diffuseColor.rgb *= 0.2 + laid.g * 1.05;
+        else if (vCode < 0.32) diffuseColor.rgb = mix(vec3(0.3, 0.29, 0.27), diffuseColor.rgb * (0.35 + laid.r * 1.05), smoothstep(0.08, 0.3, laid.r));
+        else if (vCode < 0.5) diffuseColor.rgb *= 0.45 + made.b * 0.8;
         else if (vCode < 0.7) diffuseColor.rgb *= 0.25 + made.g * 0.98;
-        else if (vCode < 0.9) diffuseColor.rgb = mix(vec3(0.36, 0.32, 0.27), diffuseColor.rgb * (0.4 + made.r * 0.85), smoothstep(0.12, 0.4, made.r));`)
+        else if (vCode < 0.9) diffuseColor.rgb = mix(vec3(0.36, 0.32, 0.27), diffuseColor.rgb * (0.4 + made.r * 0.85), smoothstep(0.12, 0.4, made.r));
+        else if (vCode < 0.96) diffuseColor.rgb *= 0.72 + laid.b * 0.56;`)
   }
   return material
 }

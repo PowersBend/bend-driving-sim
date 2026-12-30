@@ -7,6 +7,8 @@ const repo = process.env.GITHUB_REPOSITORY?.split('/')[1]
 const base = !repo ? './' : repo.toLowerCase().endsWith('.github.io') ? '/' : `/${repo}/`
 
 export default defineConfig({
+  // Lets a test read the baked tiles.
+  assetsInclude: ['**/*.glb'],
   base,
   plugins: [
     VitePWA({

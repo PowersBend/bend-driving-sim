@@ -109,8 +109,18 @@ const SIDEWALK = `
   diffuseColor.rgb *= 1.0 - joint * 0.42 * clamp(0.03 / max(pixel, 0.03), 0.0, 1.0);
   diffuseColor.rgb *= 1.0 + (texture2D(detail, vAt / 1.9).g - 0.5) * 0.7;`
 
+/** Old asphalt: faded and oil-dark patches, squares of repair, and wandering cracks sealed with tar. */
 const LOT = `
-  diffuseColor.rgb *= 1.0 + (texture2D(detail, vAt / 2.3).g - 0.5) * 0.5 + (texture2D(detail, vAt / 23.0).b - 0.5) * 0.3;`
+  float faded = texture2D(detail, vAt / 29.0).b - 0.5;
+  float grit = texture2D(detail, vAt / 2.3).g - 0.5;
+  vec2 repair = floor(vAt / vec2(9.0, 6.5) + faded * 0.4);
+  float mended = step(0.86, fract(sin(dot(repair, vec2(12.9898, 78.233))) * 43758.5453));
+  vec2 bent = vAt / vec2(7.3, 9.1) + vec2(texture2D(detail, vAt.yx / 37.0).b, texture2D(detail, vAt / 43.0).b) * 1.3;
+  vec2 spread = fwidth(bent);
+  vec2 lines = 1.0 - smoothstep(vec2(0.004), vec2(0.004) + max(spread, vec2(0.003)), abs(fract(bent) - 0.5));
+  float cracks = max(lines.x, lines.y) * clamp(0.02 / max(spread.x, 0.02), 0.0, 1.0);
+  diffuseColor.rgb *= 1.0 + grit * 0.8 + faded * 1.2 - mended * 0.16;
+  diffuseColor.rgb *= 1.0 - cracks * 0.45;`
 
 export const grassMaterial = (options: THREE.MeshLambertMaterialParameters) => surface(options, GRASS)
 export const sidewalkMaterial = (options: THREE.MeshLambertMaterialParameters) => surface(options, SIDEWALK)

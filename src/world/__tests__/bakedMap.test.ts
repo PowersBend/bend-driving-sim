@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { BuildingCollider } from '../../physics/buildingCollision.ts'
 import { VehiclePhysics } from '../../physics/VehiclePhysics.ts'
 import { NORDIC_CX90 } from '../../physics/vehicles.ts'
+import { SURFACES } from '../BuildingMaterials.ts'
 import type { TileNav } from '../navTypes.ts'
 
 const tiles = Object.values(import.meta.glob<TileNav>('../../../public/tiles/*_nav.json', { eager: true, import: 'default' }))
@@ -121,5 +122,35 @@ describe('the baked map', () => {
     expect(near).toHaveLength(1)
     expect(near[0].allWay).toBe(true)
     expect(near[0].approaches).toHaveLength(4)
+  })
+})
+
+describe('downtown buildings', () => {
+  const files = import.meta.glob<string>('../../../public/tiles/tile_{-1,0}_{-2,-3}.glb', { eager: true, query: '?inline', import: 'default' })
+
+  /** Every wall corner in a tile, as its height and its material code. */
+  function walls(url: string): { y: number; code: number }[] {
+    const bytes = Uint8Array.from(atob(url.slice(url.indexOf(',') + 1)), (c) => c.charCodeAt(0))
+    const view = new DataView(bytes.buffer)
+    const size = view.getUint32(12, true)
+    const head = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + size)))
+    const { POSITION, COLOR_0 } = head.meshes.find((m: { name: string }) => m.name === 'Buildings').primitives[0].attributes
+    const start = (accessor: number) => 28 + size + head.bufferViews[head.accessors[accessor].bufferView].byteOffset
+    return Array.from({ length: head.accessors[POSITION].count }, (_, i) => ({
+      y: view.getFloat32(start(POSITION) + i * 12 + 4, true), code: bytes[start(COLOR_0) + i * 4 + 3] / 255,
+    }))
+  }
+  const corners = Object.values(files).flatMap(walls)
+
+  it('come in brick, stucco, basalt and cedar', () => {
+    expect(Object.keys(files)).toHaveLength(4)
+    for (const code of [SURFACES.brick, SURFACES.stucco, SURFACES.basalt, SURFACES.cedar]) {
+      expect(corners.filter((c) => Math.abs(c.code - code) < 0.01).length).toBeGreaterThan(500)
+    }
+  })
+
+  it('stand one, two and three floors tall', () => {
+    // The tops of the parapets, on level ground.
+    for (const top of [5.1, 8.5, 11.9]) expect(corners.filter((c) => Math.abs(c.y - top) < 0.03).length).toBeGreaterThan(50)
   })
 })

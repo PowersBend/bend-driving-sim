@@ -88,8 +88,11 @@ CONCRETE = '#b4b0a6'
 SIDEWALK = '#9aa0a6'
 CURB_TOP = '#7f858b'
 CURB_LIP = 0.16  # width of the darker edge along the street
-LOT = '#d6d2c8'  # plazas, commercial lots and driveways, much lighter than the sidewalk beside them
-PARKING = '#5d5e60'
+INNER_LIP = '#c2c4c2'  # clean concrete border along the back of the sidewalk
+INNER_WIDTH, INNER_RISE = 0.18, 0.05
+DRIVE = '#b8b4aa'  # driveways, pale so they stand out from the street
+LOT = '#464a50'  # building lots, alleys and parking: dark weathered asphalt
+PLANTER = 1.3  # half the side of the square of grass around a street tree in a paved lot
 WHITE = '#eceae2'
 YELLOW = '#e3ac1f'
 GREEN = '#2f9e58'
@@ -97,18 +100,30 @@ WALL = '#8d8a82'
 CURB_FACE = '#70757b'
 BANK = '#7d7358'
 
-MEADOW = '#6b8252'  # lawns and parks
+MEADOW = '#5f7848'  # lawns and parks
 SAGE = '#5a7044'  # everything left wild
 LAND = {'residential': MEADOW, 'grass': MEADOW, 'park': MEADOW, 'pitch': '#6a8a4c', 'golf_course': '#6a8a4c',
         'recreation_ground': MEADOW, 'cemetery': MEADOW, 'retail': LOT, 'commercial': LOT, 'industrial': LOT}
 LOT_REACH = 14.0  # a commercial lot is paved this far from its buildings; past that it is vacant ground
 SIDING = ['#a9744a', '#8c5f3f', '#c19a6b', '#7f7464', '#b7a486', '#6f7f78', '#9b8468', '#a85f43']
 ROOFS = ['#4a4643', '#5a4d43', '#574a45', '#3f4346']
-BRICK = ['#96503b', '#a4604a', '#7e4735', '#b07a54', '#8a5b3c']
 STUCCO = ['#c3b299', '#b3a48e', '#a9927a', '#bcae9c']
 METAL = ['#8b9298', '#a39d90', '#7d8a8c']
 # What a wall is made of, stored in the vertex alpha. Must match SURFACES in src/world/BuildingMaterials.ts.
-PLAIN, BRICKS, LAP, SHINGLE = 1.0, 0.8, 0.6, 0.4
+PLAIN, TROWEL, BRICKS, LAP, SHINGLE, BASALT, CEDAR = 1.0, 0.93, 0.8, 0.6, 0.4, 0.25, 0.1
+
+# Downtown: (share, wall code, colors), and the trim and awning colors that go with them.
+FINISHES = [
+    (0.36, BRICKS, ['#9a4a36', '#a8563e', '#87402f']),  # historic warm red brick
+    (0.34, TROWEL, ['#e2d6b6', '#93a488', '#647b90', '#bd6e4e']),  # heritage stucco: cream, sage, slate blue, terracotta
+    (0.15, BASALT, ['#7b7c80', '#6c6f75', '#85807b']),  # Deschutes basalt
+    (0.15, CEDAR, ['#a07a58', '#8a6a4e', '#b08d68']),  # vertical cedar
+]
+TRIMS = ['#e6e0d0', '#3b3f42', '#6a4a35', '#c9bfa8', '#2f4238']
+FABRICS = [('#8c2f2b', '#e8e0cc'), ('#2f5a45', '#e8e0cc'), ('#2f4f74', '#e8e0cc'), ('#b9812f', '#b9812f'), ('#5b3a54', '#5b3a54'), ('#2c2f33', '#2c2f33')]
+STEEL = '#33383c'
+STREET_FLOOR, UPPER_FLOOR, PARAPET = 4.2, 3.4, 0.9
+AWNING_LOW = 2.55  # nothing hangs over the sidewalk lower than this
 
 _frame = Transformer.from_crs(
     'EPSG:4326', f'+proj=tmerc +lat_0={ORIGIN[0]} +lon_0={ORIGIN[1]} +datum=WGS84 +units=m', always_xy=True)
@@ -253,7 +268,8 @@ def add_area(mesh, geometry, height, color, alpha=1.0):
 
 
 def add_sides(mesh, geometry, top, bottom, color, area, inward=False, where=None):
-    """Upright faces around an area, facing out of it or into it. The edges where a tile was cut are left open."""
+    """Upright faces around an area, facing out of it or into it. The edges where a tile was cut are left open.
+    `top` may be worked out from (n, 2) points."""
     x0, z0, x1, z1 = area.bounds
     for poly in polygons(geometry):
         poly = shapely.orient_polygons(poly)
@@ -266,7 +282,8 @@ def add_sides(mesh, geometry, top, bottom, color, area, inward=False, where=None
                     continue
                 if inward:
                     p, q = q, p
-                mesh.quad([p[0], top, p[1]], [q[0], top, q[1]], [q[0], bottom, q[1]], [p[0], bottom, p[1]], color)
+                high = top(np.array([p, q])) if callable(top) else (top, top)
+                mesh.quad([p[0], high[0], p[1]], [q[0], high[1], q[1]], [q[0], bottom, q[1]], [p[0], bottom, p[1]], color)
 
 
 # ---------------------------------------------------------------- lines
@@ -991,6 +1008,7 @@ class Controls:
                 continue
             for a in approaches:
                 a['left_turn'] = self._left_turn(a, approaches, group)
+                a['guides'] = self._left_guides(a, group)
             center = np.mean([roads.xz[n] for n in group], axis=0)
             self.controls.append(dict(type='traffic_signals', nodes=sorted(group, key=str), center=center,
                                       source=source, approaches=approaches))
@@ -1018,6 +1036,56 @@ class Controls:
             return dict(lane=True, signal='flashing_yellow_arrow' if oncoming else 'green_arrow',
                         lane_source='osm' if 'left' in turn_tag else 'inferred')
         return dict(lane=lane, signal='circular' if can_turn else 'none', lane_source='inferred')
+
+    def _left_guides(self, approach, group):
+        """The path each lane takes through a left turn made from two or more lanes, inside lane first. Else empty.
+
+        Only for lanes the map is sure about: tagged as left-turn lanes, or mapped lanes with nowhere to go but left.
+        """
+        roads, link, direction = self.roads, approach['link'], approach['direction']
+        node = link.v if direction == 'forward' else link.u
+        count = lambda l, d: l.fwd if d == 'forward' else l.back
+        leaving = lambda n, *skip: [(l, 'forward' if e == 'u' else 'backward', turn_between(approach['heading'], heading_of(l.away(e))))
+                                    for l, e in roads.ends[n] if l not in skip and l.allows('forward' if e == 'u' else 'backward')]
+        if node not in group:
+            return []
+        tags = link.tags.get('turn:lanes:' + direction) or (link.tags.get('turn:lanes') if link.oneway else None) or ''
+        tagged = sum('left' in part for part in tags.split('|'))
+        lanes, last, sure = count(link, direction), link, link.lanes_source == 'osm'
+        # On a divided road, carry on over the first roadway to the one turned into.
+        for _ in range(2):
+            on = [(l, d) for l, d, bend in leaving(node, last) if l.u in group and l.v in group and abs(bend) < math.radians(35)]
+            if not on:
+                break
+            last, d = on[0]
+            lanes, sure = min(lanes, count(last, d)), sure and last.lanes_source == 'osm'
+            node = last.v if d == 'forward' else last.u
+        exits = leaving(node, last)
+        left = [e for e in exits if math.radians(40) < e[2] < math.radians(140)]
+        if len(left) != 1:
+            return []
+        into, way, _ = left[0]
+        lanes = min(tagged or (lanes if sure and len(exits) == 1 else 0), count(into, way))
+        if lanes < 2:
+            return []
+        guides = []
+        for i in range(lanes):
+            start, h0 = position(link, direction, approach['s'], link.span(direction)[0] + (i + 0.5) * link.lane_width)
+            side = into.span(way)[0] + (i + 0.5) * into.lane_width
+            beyond, h1 = position(into, way, 14, side)
+            bend = turn_between(h0, h1)
+            a, b = np.array([math.sin(h0), math.cos(h0)]), np.array([math.sin(h1), math.cos(h1)])
+            # Where the two lanes would cross.
+            reach, back = np.linalg.solve(np.column_stack([a, b]), beyond[[0, 2]] - start[[0, 2]])
+            radius = min(11 + i * into.lane_width, reach / math.tan(bend / 2), (back + 8) / math.tan(bend / 2))
+            corner = start[[0, 2]] + a * reach
+            first = corner - a * radius * math.tan(bend / 2)
+            middle = first + np.array([math.cos(h0), -math.sin(h0)]) * radius
+            arc = [middle - np.array([math.cos(h), -math.sin(h)]) * radius for h in np.linspace(h0, h0 + bend, 15)]
+            flat = np.array([start[[0, 2]], *arc, arc[-1] + b * 9])
+            s = along(np.insert(flat, 1, 0, axis=1))
+            guides.append(np.column_stack([flat[:, 0], np.interp(s, [0, s[-1]], [start[1], beyond[1]]), flat[:, 1]]))
+        return guides
 
     def _signs(self):
         """Stop and yield signs from the map, one control per junction and sign type."""
@@ -1217,7 +1285,7 @@ def bake_roads(tiles, roads, controls):
     service = [p for l in roads.links if not l.main for p in road_polygon(l)]
     walks = [p for l in roads.links if l.main and l.highway not in FREEWAY for p in road_polygon(l, WALK_WIDTH)]
     everything = main + service
-    tree, walk_tree = shapely.STRtree(everything), shapely.STRtree(walks)
+    tree, walk_tree, main_tree = shapely.STRtree(everything), shapely.STRtree(walks), shapely.STRtree(main)
     ramps = curb_ramps(roads, controls)
     ramp_tree = shapely.STRtree([strip for strip, _ in ramps])
     # Raised decks are drawn separately, but they cross the river too.
@@ -1237,18 +1305,31 @@ def bake_roads(tiles, roads, controls):
         drive = unary_union([drives[i] for i in drive_tree.query(area)]).buffer(3.2, quad_segs=3)
         drive = drive.difference(unary_union([streets[i] for i in street_tree.query(area)]).buffer(0.1, quad_segs=2)).intersection(asphalt[tx, tz])
         drive = unary_union([g for g in polygons(drive) if g.area > 4])
-        add_flat(meshes['Roads'], asphalt[tx, tz].difference(drive), 0.0, ASPHALT)
-        add_flat(meshes['Roads'], drive, 0.0, LOT)
+        street = asphalt[tx, tz].difference(drive)
+        main_road = unary_union([main[i] for i in main_tree.query(wide)]).buffer(3, quad_segs=3).buffer(-3, quad_segs=3)
+        alley = unary_union([g for g in polygons(street.difference(main_road)) if g.area > 4])
+        add_flat(meshes['Roads'], street.difference(alley), 0.0, ASPHALT)
+        add_flat(meshes['Roads'], alley, 0.0, LOT)
+        add_flat(meshes['Roads'], drive, 0.0, DRIVE)
+        whole = walk.union(road).buffer(0.01)
+        inner = walk.difference(whole.buffer(-INNER_WIDTH - 0.01, quad_segs=1).simplify(0.05)).intersection(area)
+        rim = shapely.boundary(whole)
+        shapely.prepare(rim)
+        # The border rises toward its outer edge, so it needs no faces of its own beyond the sidewalk's.
+        lifted = lambda at: CURB + INNER_RISE * (shapely.distance(rim, shapely.points(at)) < 0.04)
+        inner = unary_union([g for g in polygons(inner) if g.area > 0.1])
         walk = walk.intersection(area)
         paved[tx, tz] = unary_union([asphalt[tx, tz], walk, *(decks[i] for i in deck_tree.query(area))])
         for i in sorted(ramp_tree.query(area, predicate='intersects')):
             strip, rise = ramps[i]
             add_area(meshes['Sidewalks'], walk.intersection(strip), rise, SIDEWALK, direction)
             walk = walk.difference(strip)
+        inner = inner.intersection(walk).difference(road.buffer(CURB_LIP + 0.3, quad_segs=2))
         lip = walk.intersection(road.buffer(CURB_LIP, quad_segs=2))
-        add_flat(meshes['Sidewalks'], walk.difference(lip), CURB, SIDEWALK, direction)
+        add_flat(meshes['Sidewalks'], walk.difference(lip).difference(inner), CURB, SIDEWALK, direction)
         add_flat(meshes['Sidewalks'], lip, CURB, CURB_TOP, direction)
-        add_sides(meshes['Sidewalks'], walk, CURB, -0.4, CURB_FACE, area)
+        add_sides(meshes['Sidewalks'], walk, lifted, -0.4, CURB_FACE, area)
+        add_area(meshes['Sidewalks'], inner, lifted, INNER_LIP, direction)
     for link in roads.links:
         if raised(link):
             bake_ribbon(tiles, link)
@@ -1367,6 +1448,14 @@ def bake_markings(tiles, roads, controls):
     for control in controls.controls:
         for a in control['approaches']:
             bake_approach(tiles, control, a)
+    for control in controls.controls:
+        for a in control['approaches']:
+            guides = [cut_every(g, 1.0) for g in a.get('guides', [])]
+            for one, two in zip(guides, guides[1:]):
+                # Dashes between the turning lanes, matched up by how far through the turn they are.
+                at = np.linspace(0, 1, 40)
+                even = [np.column_stack([np.interp(at * along(g)[-1], along(g), g[:, k]) for k in range(3)]) for g in (one, two)]
+                tiles.stripe((even[0] + even[1]) / 2 + [0, 0.02, 0], 0, WHITE, 0.14, dash=(0.7, 1.1))
     for walk in controls.crosswalks:
         bake_crosswalk(tiles, walk)
 
@@ -1415,7 +1504,8 @@ def load_features(bbox):
     frame = frame[frame.geometry.geom_type.isin(['Polygon', 'MultiPolygon'])]
     project = lambda c: np.column_stack(to_xz(c[:, 1], c[:, 0]))
     shapes = shapely.make_valid(shapely.transform(frame.geometry.values, project))
-    return list(zip(frame.drop(columns='geometry').to_dict('records'), shapes))
+    ids = [i[-1] for i in frame.index]
+    return [({**row, 'map_id': int(i)}, shape) for row, i, shape in zip(frame.drop(columns='geometry').to_dict('records'), ids, shapes)]
 
 
 def land_use(features):
@@ -1425,11 +1515,15 @@ def land_use(features):
     return sorted(land, key=lambda item: -item[1].area)
 
 
-def paved_lots(land, shapes, roads):
-    """Plazas and commercial lots: business land close to its buildings. The rest of it is vacant."""
+def downtown_box():
     south, north, west, east = DOWNTOWN
     x, z = to_xz(np.array([south, north]), np.array([west, east]))
-    lots = box(min(x), min(z), max(x), max(z))
+    return box(min(x), min(z), max(x), max(z))
+
+
+def paved_lots(land, shapes, roads):
+    """Plazas and commercial lots: business land close to its buildings. The rest of it is vacant."""
+    lots = downtown_box()
     for kind, shape in land:
         lots = lots.union(shape) if LAND[kind] == LOT else lots.difference(shape)
     near = unary_union([s.buffer(LOT_REACH + 6, quad_segs=2) for s, _ in shapes]).buffer(-6, quad_segs=2)
@@ -1437,7 +1531,7 @@ def paved_lots(land, shapes, roads):
     return lots.intersection(near).difference(verge).simplify(0.2)
 
 
-def bake_ground(tiles, terrain, features, asphalt, paved, land, lots):
+def bake_ground(tiles, terrain, features, asphalt, paved, land, lots, planters):
     gx, gz = np.meshgrid(terrain.x, terrain.z)
     rng = np.random.default_rng(7)
     colors = np.tile(linear(SAGE), (gx.size, 1))
@@ -1446,6 +1540,7 @@ def bake_ground(tiles, terrain, features, asphalt, paved, land, lots):
         shapely.prepare(shape)
         # Paved lots are drawn on top, with a clean edge.
         colors[shapely.contains_properly(shape, points)] = linear(LAND[kind] if LAND[kind] != LOT else SAGE)
+    colors[shapely.contains_properly(downtown_box(), points)] = linear(MEADOW)  # seen in the planters
     colors[terrain.h.ravel() > 4] = linear(SAGE)
     colors *= rng.uniform(0.88, 1.08, (gx.size, 1))
     colors = np.clip(colors, 0, 1).reshape(*gx.shape, 3)
@@ -1494,8 +1589,8 @@ def bake_ground(tiles, terrain, features, asphalt, paved, land, lots):
         shores[tx, tz] = [footprint(shapely.orient_polygons(g)) for g in polygons(wet.difference(paved[tx, tz].buffer(0.6)).simplify(0.4))
                           if g.area > 20]
         cars = unary_union([g for g in parking if g.intersects(area)]).intersection(level).difference(unary_union([asphalt[tx, tz], wet]))
-        add_flat(meshes['Surfaces'], cars, -0.035, PARKING)
-        lot = lots.intersection(area).intersection(level).difference(unary_union([paved[tx, tz], wet, cars]))
+        add_flat(meshes['Surfaces'], cars, -0.035, LOT)
+        lot = lots.intersection(area).intersection(level).difference(unary_union([paved[tx, tz], wet, cars, planters]))
         add_flat(meshes['Surfaces'], unary_union([g for g in polygons(lot) if g.area > 3]), -0.035, LOT)
     return shores
 
@@ -1530,8 +1625,10 @@ def classify(row, shape, land, tree):
         else:
             style = 'apartments' if zone == 'residential' or shape.area < 900 else 'shop'
     rng = random.Random(round(center.x * 7 + center.y * 13))
+    if style == 'shop' and downtown:
+        return 'downtown', stories(row, shape), random.Random(row['map_id'])
     height = {'house': rng.choice([3.0, 3.2, 5.6]), 'shed': 2.6, 'apartments': rng.choice([6.4, 9.2]),
-              'shop': rng.choice([6.5, 8.5, 10.5]) if downtown else rng.choice([4.8, 5.6, 6.4]),
+              'shop': rng.choice([4.8, 5.6, 6.4]),
               'warehouse': rng.choice([6.0, 7.5]), 'civic': 7.0, 'roof': 5.0}[style]
     try:
         if tag(row, 'height'):
@@ -1540,7 +1637,20 @@ def classify(row, shape, land, tree):
             height = max(1.0, float(tag(row, 'building:levels'))) * 3.2
     except ValueError:
         pass
-    return ('brick' if style == 'shop' and downtown else style), max(2.4, height), rng
+    return style, max(2.4, height), rng
+
+
+def stories(row, shape):
+    """Floors of a downtown building: as mapped, or else 1 to 3, always the same for the same map id."""
+    try:
+        if tag(row, 'building:levels'):
+            return max(1, round(float(tag(row, 'building:levels'))))
+        if tag(row, 'height'):
+            return max(1, round((float(tag(row, 'height').split()[0].rstrip('m')) - PARAPET) / 3.6))
+    except ValueError:
+        pass
+    floors = random.Random(row['map_id'] * 31 + 5).choices([1, 2, 3], [0.36, 0.42, 0.22])[0]
+    return min(floors, 2) if shape.area < 110 else floors
 
 
 def bake_buildings(tiles, terrain, features, roads):
@@ -1548,7 +1658,9 @@ def bake_buildings(tiles, terrain, features, roads):
     tree = shapely.STRtree([g for _, g in land])
     lanes = [p for l in roads.links if l.main for p in road_polygon(l, 0.5, only_flat=False)]
     lane_tree = shapely.STRtree(lanes)
-    count, footprints, shapes = 0, [], []
+    streets = [p for l in roads.links if l.main and l.highway not in FREEWAY for p in road_polygon(l)]
+    street_tree = shapely.STRtree(streets)
+    count, footprints, shapes, downtown, covers = 0, [], [], [], []
     for row, shape in features:
         if tag(row, 'building') in (None, 'no'):
             continue
@@ -1564,13 +1676,271 @@ def bake_buildings(tiles, terrain, features, roads):
             if mesh:
                 panes = tiles.at(part.centroid.x, part.centroid.y, 'Windows')
                 style, height, rng = classify(row, part, land, tree)
-                add_building(mesh, panes, shapely.orient_polygons(part), style, height, rng, terrain)
+                if style == 'downtown':
+                    downtown.append((mesh, panes, shapely.orient_polygons(part), height, rng))
+                else:
+                    add_building(mesh, panes, shapely.orient_polygons(part), style, height, rng, terrain)
                 count += 1
                 shapes.append((part, style))
                 # Open canopies can be driven under, so they are not solid.
                 if tag(row, 'building') != 'roof':
                     footprints.append(footprint(part))
-    return count, footprints, shapes
+    # Downtown waits until every neighbor is known, to tell street fronts from shared walls.
+    solid = shapely.STRtree([s for s, _ in shapes])
+    near = shapely.STRtree([d[2] for d in downtown])
+    looks = {}
+    for n, (mesh, panes, shape, floors, rng) in enumerate(downtown):
+        beside = [looks[i] for i in near.query(shape.buffer(3)) if i in looks]
+        looks[n] = pick_finish(rng, beside)
+        covers += Facade(mesh, panes, shape, floors, looks[n], rng, terrain, solid, streets, street_tree).build()
+    codes = [skin for skin, _ in looks.values()]
+    floors = [d[3] for d in downtown]
+    print(f'  Downtown: {len(downtown)} shops, brick {codes.count(BRICKS)}, stucco {codes.count(TROWEL)}, basalt {codes.count(BASALT)}, '
+          f'cedar {codes.count(CEDAR)}; floors {[floors.count(k) for k in sorted(set(floors))]}; {len(covers)} awnings')
+    return count, footprints, shapes, covers
+
+
+def pick_finish(rng, beside):
+    """A wall code and color no building next door has, and if possible a different material too."""
+    options = [(share / len(colors), code, c) for share, code, colors in FINISHES for c in colors]
+    for taken in (lambda o: any(o[1] == code for code, _ in beside), lambda o: (o[1], o[2]) in beside, lambda o: False):
+        left = [o for o in options if not taken(o)]
+        if left:
+            _, code, color = rng.choices(left, [o[0] for o in left])[0]
+            return code, color
+
+
+class Facade:
+    """One downtown building: street fronts with shops, plain backs, and a parapet around a sunken roof."""
+
+    def __init__(self, mesh, panes, shape, floors, finish, rng, terrain, solid, streets, street_tree):
+        self.mesh, self.panes, self.shape, self.floors, self.rng = mesh, panes, shape, floors, rng
+        self.solid, self.streets, self.street_tree = solid, streets, street_tree
+        (self.skin, self.color), self.trim = finish, rng.choice([t for t in TRIMS if t != finish[1]])
+        self.rings = [np.array(r.coords)[:-1] for r in [shape.exterior, *shape.interiors]]
+        ground = terrain.at(self.rings[0][:, 0], self.rings[0][:, 1])
+        self.floor, self.base = float(ground.min()) - 0.3, float(np.median(ground))
+        self.roof = self.base + STREET_FLOOR + UPPER_FLOOR * (floors - 1)
+        self.top = self.roof + PARAPET
+        self.crown = rng.choice(['stepped', 'corbel', 'bracket', 'cap', 'piers'])
+        self.upper = rng.choice(['pairs', 'wide', 'tall', 'even'])
+        self.covers = []
+
+    def build(self):
+        for k, ring in enumerate(self.rings):
+            for p, q in zip(ring, np.roll(ring, -1, axis=0)):
+                length = math.dist(p, q)
+                if length < 0.05:
+                    continue
+                self.p, self.d, self.length = p, (q - p) / length, length
+                self.n = np.array([self.d[1], -self.d[0]])
+                shared, room = self.outlook() if k == 0 else (False, None)
+                if room is not None and length > 4:
+                    self.street_front(room)
+                else:
+                    self.wall(0, length, self.floor, self.top)
+                    if not shared and length > 5:
+                        self.windows(self.base + 1.2, self.base + 2.5, 4.6, 1.2)
+                        self.upper_windows(plain=True)
+                self.crown_wall(room is not None and length > 4)
+        add_flat(self.mesh, self.shape, self.roof, self.rng.choice(ROOFS))
+        return self.covers
+
+    # -- where things are: u along the wall, y up, out from it
+
+    def at(self, u, y, out=0.0):
+        x, z = self.p + self.d * u + self.n * out
+        return np.array([x, y, z])
+
+    def outlook(self):
+        """(is another building right behind this wall, meters of clear ground to the street or None)."""
+        middle = self.p + self.d * self.length / 2
+        shared = len(self.solid.query(shapely.Point(middle + self.n * 0.7), predicate='intersects')) > 0
+        if shared:
+            return True, None
+        look = LineString([middle + self.n * 0.4, middle + self.n * 16])
+        hits = [look.intersection(self.streets[i]).distance(shapely.Point(middle)) for i in self.street_tree.query(look, predicate='intersects')]
+        if not hits:
+            return False, None
+        clear = LineString([middle + self.n * 0.4, middle + self.n * min(hits)])
+        return False, None if len(self.solid.query(clear, predicate='intersects')) else min(hits)
+
+    # -- pieces
+
+    def face(self, points, toward, color, skin=PLAIN):
+        a, b, c, d = points
+        if np.cross(b - a, c - a) @ toward < 0:
+            a, b, c, d = d, c, b, a
+        self.mesh.quad(a, b, c, d, color, skin)
+
+    def wall(self, u0, u1, low, high, out=0.0, color=None, skin=None):
+        if u1 - u0 > 0.02 and high - low > 0.02:
+            self.mesh.quad(self.at(u0, low, out), self.at(u0, high, out), self.at(u1, high, out), self.at(u1, low, out),
+                           color or self.color, self.skin if skin is None else skin)
+
+    def block(self, u0, u1, low, high, out, color, back=0.0, skin=PLAIN, under=True):
+        """A box standing out from the wall. Its back is left open."""
+        up, across, away = np.array([0, 1.0, 0]), np.array([self.d[0], 0, self.d[1]]), np.array([self.n[0], 0, self.n[1]])
+        c = lambda u, y, o: self.at(u, y, o)
+        self.face([c(u0, low, out), c(u0, high, out), c(u1, high, out), c(u1, low, out)], away, color, skin)
+        self.face([c(u0, high, back), c(u0, high, out), c(u1, high, out), c(u1, high, back)], up, color, PLAIN)
+        if under:
+            self.face([c(u0, low, back), c(u0, low, out), c(u1, low, out), c(u1, low, back)], -up, color, PLAIN)
+        self.face([c(u0, low, back), c(u0, high, back), c(u0, high, out), c(u0, low, out)], -across, color, skin)
+        self.face([c(u1, low, back), c(u1, high, back), c(u1, high, out), c(u1, low, out)], across, color, skin)
+
+    def pane(self, u0, u1, low, high, out=0.05):
+        if u1 - u0 > 0.25:
+            self.panes.add(self.at(u0, low, out)[None], self.at(u1, high, out)[None])
+
+    def windows(self, low, high, spacing, width):
+        count = int(self.length // spacing)
+        for u in (np.arange(count) + 0.5) / max(count, 1) * self.length:
+            self.pane(u - width / 2, u + width / 2, low, high)
+
+    def upper_windows(self, plain=False):
+        for k in range(1, self.floors):
+            low = self.base + STREET_FLOOR + UPPER_FLOOR * (k - 1) + 0.9
+            if plain:
+                self.windows(low, low + 1.4, 5.2, 1.1)
+                continue
+            if self.upper == 'wide':
+                self.windows(low, low + 1.5, 3.4, 2.3)
+            elif self.upper == 'tall':
+                self.windows(low - 0.35, low + 1.8, 2.3, 1.0)
+            elif self.upper == 'even':
+                self.windows(low, low + 1.7, 2.6, 1.25)
+            else:
+                count = int(self.length // 3.9)
+                for u in (np.arange(count) + 0.5) / max(count, 1) * self.length:
+                    self.pane(u - 1.2, u - 0.12, low, low + 1.7)
+                    self.pane(u + 0.12, u + 1.2, low, low + 1.7)
+            sill = low - (0.5 if self.upper == 'tall' else 0.15)
+            self.block(0.15, self.length - 0.15, sill, sill + 0.12, 0.1, self.trim)
+
+    # -- the street side
+
+    def street_front(self, room):
+        shops = max(1, round(self.length / self.rng.uniform(6.5, 9.0)))
+        width = self.length / shops
+        lintel = self.base + 3.0
+        self.wall(0, self.length, lintel, self.top)
+        styles, last = ['plate', 'transom', 'divided', 'tall'], None
+        for i in range(shops):
+            last = self.rng.choice([s for s in styles if s != last])
+            self.shop(i * width, (i + 1) * width, lintel, last, room)
+        self.block(0.05, self.length - 0.05, self.base + 3.85, self.base + 4.05, 0.12, self.trim)
+        self.upper_windows()
+
+    def shop(self, u0, u1, lintel, style, room):
+        rng, base = self.rng, self.base
+        pier, door = 0.35, 1.7
+        span = u1 - u0 - 2 * pier
+        if span < 3:
+            door, at = 0, u0 + pier
+            self.wall(u0, u1, self.floor, lintel)
+        else:
+            at = u0 + pier + (span - door) * rng.choice([0.0, 0.5, 1.0, 0.5])
+            deep = rng.uniform(0.8, 1.3)
+            # The wall is left open here, so the entry really is set back.
+            self.wall(u0, at, self.floor, lintel)
+            self.wall(at + door, u1, self.floor, lintel)
+            self.entry(at, at + door, lintel, deep)
+        accent = rng.choice([self.trim, *[f[0] for f in FABRICS]])
+        low, high = {'plate': (0.5, 2.75), 'transom': (0.7, 2.2), 'divided': (0.65, 2.7), 'tall': (0.2, 2.85)}[style]
+        for a, b in ((u0 + pier, at - 0.12), (at + door + 0.12, u1 - pier)):
+            if b - a < 0.6:
+                continue
+            if style != 'tall':
+                self.block(a, b, base + 0.05, base + low - 0.06, 0.07, accent, under=False)  # bulkhead under the glass
+            count = max(1, round((b - a) / {'plate': 3.6, 'transom': 2.4, 'divided': 0.95, 'tall': 1.3}[style]))
+            gap = {'plate': 0.1, 'transom': 0.08, 'divided': 0.04, 'tall': 0.3}[style]
+            each = (b - a) / count
+            for k in range(count):
+                self.pane(a + k * each + gap / 2, a + (k + 1) * each - gap / 2, base + low, base + high)
+            if style == 'transom':
+                small = max(2, round((b - a) / 0.8))
+                for k in range(small):
+                    self.pane(a + (b - a) * k / small + 0.03, a + (b - a) * (k + 1) / small - 0.03, base + 2.32, base + 2.85)
+        if rng.random() < 0.7:  # sign band
+            self.block(u0 + pier, u1 - pier, base + 3.3, base + 3.75, 0.08, accent)
+        self.awning(u0 + 0.25, u1 - 0.25, rng.choices(['fabric', 'metal', None], [0.55, 0.27, 0.18])[0], min(1.35, room - 0.5))
+
+    def entry(self, u0, u1, lintel, deep):
+        across, up = np.array([self.d[0], 0, self.d[1]]), np.array([0, 1.0, 0])
+        for u, toward in ((u0, across), (u1, -across)):
+            self.face([self.at(u, self.floor), self.at(u, lintel), self.at(u, lintel, -deep), self.at(u, self.floor, -deep)], toward, self.trim)
+        self.face([self.at(u0, lintel), self.at(u1, lintel), self.at(u1, lintel, -deep), self.at(u0, lintel, -deep)], -up, self.trim)
+        self.face([self.at(u0, self.base + 0.02), self.at(u1, self.base + 0.02), self.at(u1, self.base + 0.02, -deep), self.at(u0, self.base + 0.02, -deep)], up, CONCRETE)
+        self.wall(u0, u1, self.floor, lintel, -deep, self.trim, PLAIN)
+        middle = (u0 + u1) / 2
+        self.pane(middle - 0.55, middle + 0.55, self.base + 0.1, self.base + 2.3, -deep + 0.05)
+        self.pane(middle - 0.55, middle + 0.55, self.base + 2.38, self.base + 2.8, -deep + 0.05)
+
+    def awning(self, u0, u1, kind, reach):
+        if not kind or reach < 0.6 or u1 - u0 < 1.5:
+            return
+        low = self.base + AWNING_LOW
+        if kind == 'metal':
+            self.block(u0, u1, low + 0.4, low + 0.55, reach, STEEL)
+        else:
+            main, stripe = self.rng.choice(FABRICS)
+            high, count = low + 0.75, max(1, round((u1 - u0) / 0.8)) if main != stripe else 1
+            out = np.array([self.n[0], 0.6, self.n[1]])
+            for k in range(count):
+                a, b = u0 + (u1 - u0) * k / count, u0 + (u1 - u0) * (k + 1) / count
+                color = stripe if k % 2 else main
+                for points in self.canopy(a, b, high, low, reach):
+                    self.face(points, out, color)
+            for points in self.canopy(u0, u1, high, low, reach):
+                self.face(points, -out, main)  # seen from below too
+            across = np.array([self.d[0], 0, self.d[1]])
+            for u in (u0, u1):
+                points = [self.at(u, high), self.at(u, low + 0.22, reach), self.at(u, low, reach), self.at(u, low + 0.22)]
+                self.face(points, across, main)
+                self.face(points, -across, main)
+        self.covers.append(Polygon([self.at(u, 0, o)[[0, 2]] for u, o in ((u0, 0), (u1, 0), (u1, reach), (u0, reach))]))
+
+    def canopy(self, a, b, high, low, reach):
+        """The slope of an awning and the edge that hangs from it."""
+        fold = low + 0.22
+        return ([self.at(a, high), self.at(b, high), self.at(b, fold, reach), self.at(a, fold, reach)],
+                [self.at(a, fold, reach), self.at(b, fold, reach), self.at(b, low, reach), self.at(a, low, reach)])
+
+    # -- the roofline
+
+    def crown_wall(self, street):
+        top, length, trim = self.top, self.length, self.trim
+        inside = -np.array([self.n[0], 0, self.n[1]])
+        self.face([self.at(0, self.roof), self.at(0, top), self.at(length, top), self.at(length, self.roof)], inside, self.color)
+        self.block(0, length, top - 0.02, top + 0.12, 0.08, trim, back=-0.25)
+        if not street:
+            return
+        if self.crown == 'stepped':
+            for part, rise in ((0.62, 0.45), (0.3, 0.85)):
+                edge = length * (1 - part) / 2
+                self.block(edge, length - edge, top + 0.1, top + rise, 0.02, self.color, back=-0.25, skin=self.skin)
+                self.back(edge, length - edge, top + 0.1, top + rise)
+                self.block(edge - 0.08, length - edge + 0.08, top + rise, top + rise + 0.1, 0.1, trim, back=-0.3)
+                self.back(edge - 0.08, length - edge + 0.08, top + rise, top + rise + 0.1, -0.3)
+        elif self.crown == 'corbel':
+            for drop, out in ((0.55, 0.1), (0.38, 0.2), (0.2, 0.32)):
+                self.block(0, length, top - drop, top - drop + 0.18, out, trim)
+        elif self.crown == 'bracket':
+            self.block(0, length, top - 0.22, top + 0.0, 0.42, trim)
+            count = max(2, int(length // 1.3))
+            for u in (np.arange(count) + 0.5) / count * length:
+                self.block(u - 0.09, u + 0.09, top - 0.65, top - 0.2, 0.3, trim)
+        elif self.crown == 'piers':
+            count = max(1, round(length / 6))
+            for k in range(count + 1):
+                u = min(max(length * k / count, 0.3), length - 0.3)
+                self.block(u - 0.3, u + 0.3, self.base + 4.05, top + 0.45, 0.12, self.color, back=-0.25, skin=self.skin)
+                self.back(u - 0.3, u + 0.3, top, top + 0.45)
+
+    def back(self, u0, u1, low, high, out=-0.25):
+        self.face([self.at(u0, low, out), self.at(u0, high, out), self.at(u1, high, out), self.at(u1, low, out)],
+                  -np.array([self.n[0], 0, self.n[1]]), self.color)
 
 
 def footprint(shape):
@@ -1609,18 +1979,15 @@ def add_building(mesh, panes, shape, style, height, rng, terrain):
             add_walls(mesh, ring, top - 0.5, top, CONCRETE)
         add_flat(mesh, shape, top, CONCRETE)
         return
-    palette = {'house': SIDING, 'shed': SIDING, 'apartments': SIDING, 'brick': BRICK, 'shop': STUCCO,
+    palette = {'house': SIDING, 'shed': SIDING, 'apartments': SIDING, 'shop': STUCCO,
                'warehouse': METAL, 'civic': STUCCO}[style]
     color = rng.choice(palette)
     roof = rng.choice(ROOFS)
     base = float(np.median(ground))
-    skin = {'house': LAP, 'shed': LAP, 'apartments': LAP, 'brick': BRICKS}.get(style, PLAIN)
-    trim = top - 0.45 if style == 'brick' else top
+    skin = {'house': LAP, 'shed': LAP, 'apartments': LAP}.get(style, PLAIN)
     for ring in rings:
-        add_walls(mesh, ring, floor, trim, color, skin)
-        if style == 'brick':
-            add_walls(mesh, ring, trim, top, '#6a4a35')
-        if style in ('brick', 'shop') and height > 4:
+        add_walls(mesh, ring, floor, top, color, skin)
+        if style == 'shop' and height > 4:
             add_windows(panes, ring, base + 0.5, base + 2.9, 4.5, 3.6)
             level = base + 4.2
             while level + 1.6 < top - 0.9:
@@ -1690,7 +2057,7 @@ def distance_to(shapes):
     return measure
 
 
-def plant(names, terrain, features, roads, controls, land, lots, shapes):
+def plant(names, terrain, features, roads, controls, land, lots, shapes, covers):
     """Places trees and shrubs. Branches included, none touches a road, sidewalk, parking lot, building or water."""
     rng = np.random.default_rng(23)
     spots = []  # arrays of x, z, kind, in the order they get to claim their ground
@@ -1758,7 +2125,7 @@ def plant(names, terrain, features, roads, controls, land, lots, shapes):
         [p for l in roads.links for p in road_polygon(l, only_flat=False)],
         [g for row, g in features if tag(row, 'amenity') == 'parking' or tag(row, 'leisure') == 'pitch'
          or tag(row, 'natural') == 'water' or tag(row, 'waterway') == 'riverbank'],
-        [s for s, _ in shapes])]
+        [s for s, _ in shapes] + covers)]
     walks = distance_to([p for l in main if l.highway not in FREEWAY for p in road_polygon(l, WALK_WIDTH, only_flat=False)])(points)
     freeway = distance_to([p for l in main if l.highway in FREEWAY for p in road_polygon(l, only_flat=False)])(points)
     ends = defaultdict(list)
@@ -1794,8 +2161,13 @@ def plant(names, terrain, features, roads, controls, land, lots, shapes):
         y = float(terrain.at(np.array([px]), np.array([pz]))[0])
         out[math.floor(px / TILE), math.floor(pz / TILE)] += [int(kind[i]), round(px, 1), round(y, 1), round(pz, 1), round(float(tall[i]), 1)]
         counts[kind[i]] += 1
+    # Street trees in paved lots stand in squares of grass.
+    beds = np.array([(x, z) for list_ in out.values() for kind_, x, z in zip(list_[::5], list_[1::5], list_[3::5])
+                     if kind_ == LEAFY and lots.contains(shapely.Point(x, z))])
+    planters = unary_union([shapely.affinity.rotate(box(x - PLANTER, z - PLANTER, x + PLANTER, z + PLANTER), turn * 180)
+                            for (x, z), turn in zip(beds, street_direction(roads)(beds))])
     print(f'  {counts[PINE]} pines, {counts[LEAFY]} leafy trees, {counts[SHRUB]} shrubs')
-    return out
+    return out, planters
 
 
 # ---------------------------------------------------------------- nav files
@@ -1841,6 +2213,8 @@ def nav_approach(control, a, index):
         left = a['left_turn']
         out['leftTurn'] = dict(dedicatedLane=left['lane'], laneSource=left['lane_source'],
                                signal=left['signal'], signalSource=left.get('signal_source', 'inferred'))
+        if a['guides']:
+            out['leftTurn']['guides'] = [xyz(g) for g in a['guides']]
         # Heads hang over the far side of the junction, one per lane.
         ahead = np.array([math.sin(heading), 0, math.cos(heading)])
         gap = np.array([control['center'][0], 0, control['center'][1]]) - a['point']
@@ -2028,11 +2402,11 @@ def bake_tiles():
     tiles = Tiles(names)
     asphalt, paved = bake_roads(tiles, roads, controls)
     bake_markings(tiles, roads, controls)
-    buildings, footprints, shapes = bake_buildings(tiles, terrain, features, roads)
+    buildings, footprints, shapes, covers = bake_buildings(tiles, terrain, features, roads)
     land = land_use(features)
     lots = paved_lots(land, shapes, roads)
-    shores = bake_ground(tiles, terrain, features, asphalt, paved, land, lots)
-    plants = plant(names, terrain, features, roads, controls, land, lots, shapes)
+    plants, planters = plant(names, terrain, features, roads, controls, land, lots, shapes, covers)
+    shores = bake_ground(tiles, terrain, features, asphalt, paved, land, lots, planters)
 
     TILE_DIR.mkdir(parents=True, exist_ok=True)
     for old in TILE_DIR.glob('tile_*'):
