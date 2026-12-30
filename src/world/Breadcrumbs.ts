@@ -26,7 +26,7 @@ export class Breadcrumbs {
     const points = [[0, 0.55], [half, -0.2], [half, -0.6], [0, 0.15], [-half, -0.6], [-half, -0.2]]
     shape.setAttribute('position', new THREE.Float32BufferAttribute(points.flatMap(([x, z]) => [x, 0, z]), 3))
     shape.setIndex([0, 3, 1, 1, 3, 2, 0, 5, 3, 3, 5, 4])
-    const paint = new THREE.MeshBasicMaterial({
+    const paint = new THREE.MeshBasicMaterial({ toneMapped: false,
       color: 0x7fe9ff, transparent: true, opacity: 0.42, depthWrite: false, side: THREE.DoubleSide,
       polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5,
     })

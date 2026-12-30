@@ -37,6 +37,9 @@ import { createPlaceholderModel } from './world/placeholderModel.ts'
 import { ghostModel } from './world/ghostModel.ts'
 import { PedestrianManager } from './world/PedestrianManager.ts'
 import { TrafficManager, type Obstacle } from './world/TrafficManager.ts'
+import { skyReflections } from './world/environment.ts'
+import { loadTrafficModel } from './world/loadTrafficModels.ts'
+import { KINDS, type TrafficKind } from './world/trafficModels.ts'
 import { HorizonRing } from './world/HorizonRing.ts'
 import { IntersectionProps } from './world/IntersectionProps.ts'
 import { LessonMarkers } from './world/LessonMarkers.ts'
@@ -50,6 +53,8 @@ const MAX_FRAME_TIME = 0.1
 const HAZE = 0xc3d5e2
 /** Early-afternoon sun in the south-southwest, high over the desert. */
 const SUN_OFFSET = new THREE.Vector3(-55, 105, 80)
+/** Filmic tone mapping darkens the middle tones, so this makes up for it. */
+const EXPOSURE = 1.1
 const SHADOW_RANGE = 70
 const SHADOW_MAP = 2048
 /** Traffic and pedestrians move every other physics step. */
@@ -62,18 +67,23 @@ const ui = document.querySelector<HTMLElement>('#ui')!
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true })
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
 renderer.shadowMap.enabled = true
+// Soft-edged in this version of Three.js.
 renderer.shadowMap.type = THREE.PCFShadowMap
+renderer.toneMapping = THREE.ACESFilmicToneMapping
+renderer.toneMappingExposure = EXPOSURE
 
 const scene = new THREE.Scene()
 scene.background = new THREE.Color(HAZE)
 scene.fog = new THREE.Fog(HAZE, 180, 560)
-scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x8a7a5c, 1.7))
-const sun = new THREE.DirectionalLight(0xfff0d6, 2.9)
+scene.environment = skyReflections(renderer, SUN_OFFSET)
+scene.environmentIntensity = 0.65
+scene.add(new THREE.HemisphereLight(0xd6e4f7, 0x8f7f62, 0.95))
+const sun = new THREE.DirectionalLight(0xfff0d6, 3.3)
 sun.castShadow = true
 sun.shadow.mapSize.set(SHADOW_MAP, SHADOW_MAP)
 sun.shadow.bias = -0.0006
 sun.shadow.normalBias = 0.03
-sun.shadow.radius = 2
+sun.shadow.radius = 2.5
 Object.assign(sun.shadow.camera,
   { left: -SHADOW_RANGE, right: SHADOW_RANGE, top: SHADOW_RANGE, bottom: -SHADOW_RANGE, near: 1, far: 320 })
 scene.add(sun, sun.target)
@@ -89,6 +99,12 @@ physics.collider = collider
 const traffic = new TrafficManager()
 const pedestrians = new PedestrianManager()
 traffic.crossingBusy = (walk) => pedestrians.blocking(walk)
+pedestrians.surface = (x, z, from) => tiles.heightAt(x, z, from)
+for (const kind of Object.keys(KINDS) as TrafficKind[]) {
+  loadTrafficModel(kind)
+    .then((shape) => traffic.useShape(kind, shape))
+    .catch((error: unknown) => console.warn(`Keeping the simple ${kind}: its model did not load.`, error))
+}
 const rules = new OregonRulesEngine(bus, DEFAULT_VEHICLE.length, traffic, pedestrians)
 const ghost = new TextbookDriverAI(bus, DEFAULT_VEHICLE, {
   conflict: (approach, movement) => traffic.conflict(approach, movement),
@@ -112,18 +128,7 @@ const course = new TutorialCourse(DEFAULT_VEHICLE, traffic, pedestrians, planner
     away = true
     placeCar({ x, y, z, heading })
   },
-  frame: (x, y, z, yaw, span, aside) => {
-    // Several blocks fit a wide screen best lying across it.
-    if (span > 150 && innerWidth > innerHeight * 1.2) {
-      yaw += Math.PI / 2
-      span *= 0.48
-    }
-    // Upright phones have no width to spare.
-    const right = aside * THREE.MathUtils.clamp(innerWidth / innerHeight - 0.6, 0, 1)
-    // Back a little, so the buttons along the bottom do not cover the start.
-    const back = span * 0.06
-    cameras.raise(x - Math.cos(yaw) * right - Math.sin(yaw) * back, tiles.heightAt(x, z, y), z + Math.sin(yaw) * right - Math.cos(yaw) * back, yaw, span, HIGHEST_LESSON)
-  },
+  frame: (spots, y, yaw) => cameras.raiseOver(spots, tiles.heightAt(spots[0].x, spots[0].z, y), yaw),
   seat: (time) => {
     rules.skipTo(time)
     home = null
@@ -145,9 +150,8 @@ const playerCar: Obstacle = {
   x: 0, z: 0, heading: 0, speed: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width,
 }
 let bubbleSteps = 0
-/** Lessons may lift the camera this high, to fit several blocks. */
-const HIGHEST_LESSON = 235
 let navVersion = 0
+/** Earned again each session. */
 let mascotUnlocked = false
 // The simple box SUV stands in until the real model arrives, and stays if it cannot load.
 let rig = new VehicleRig(createPlaceholderModel(DEFAULT_VEHICLE), DEFAULT_VEHICLE)
@@ -168,7 +172,7 @@ loadVehicleModel(DEFAULT_VEHICLE)
     scene.remove(rig.root)
     disposeModel(rig.root)
     rig = loaded
-    if (mascotUnlocked) rig.showMascot()
+    rig.showMascot(mascotUnlocked)
     rig.showGps(gpsPicture)
     scene.add(rig.root)
   })
@@ -284,7 +288,7 @@ new ScoreToast(ui, bus)
 new ReportCardModal(ui, bus)
 bus.on('mascotUnlocked', () => {
   mascotUnlocked = true
-  rig.showMascot()
+  rig.showMascot(true)
 })
 new InstructorFeedback(bus).start()
 
@@ -626,8 +630,9 @@ function frame(now: number): void {
       course.step()
       accumulator -= PHYSICS_DT
     }
-    // Several blocks do not fit on the screen, so go along with the car.
-    if (course.tier === 2) cameras.craneTo(physics.state.x, physics.state.z)
+    // Close while driving; back a little while waiting, so there is time to see who is coming.
+    if (course.waiting) cameras.craneBack(physics.state)
+    else cameras.craneFollow(physics.state)
   } else if (replayTime === replayTime) {
     if (roadReady) accumulator += dt
     while (accumulator >= PHYSICS_DT && replayTime === replayTime) {
@@ -663,7 +668,7 @@ function frame(now: number): void {
   const alpha = accumulator / PHYSICS_DT
   for (const key of SMOOTHED) shown[key] = previous[key] + (s[key] - previous[key]) * alpha
 
-  tiles.update(shown.x, shown.z)
+  tiles.update(shown.x, shown.z, now / 1000)
   arriving = false
   if (navVersion !== tiles.navVersion) {
     navVersion = tiles.navVersion
@@ -672,7 +677,7 @@ function frame(now: number): void {
     props.rebuild(tiles.loadedNav())
     traffic.loadRoads(tiles.loadedNav())
     pedestrians.loadRoads(tiles.loadedNav())
-    collider.load([...tiles.loadedNav()].flatMap((nav) => nav.buildings))
+    collider.load([...tiles.loadedNav()].flatMap((nav) => [...nav.buildings, ...nav.water]))
   }
   course.update()
   // Lessons, previews and replays each run the lights on a clock of their own.

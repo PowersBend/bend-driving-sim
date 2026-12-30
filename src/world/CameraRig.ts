@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { fitCrane } from './craneFit.ts'
 import type { LookInput } from '../controls/types.ts'
 import type { VehicleState } from '../physics/VehiclePhysics.ts'
 import type { VehicleConfig } from '../physics/vehicles.ts'
@@ -40,8 +41,13 @@ const RETURN_SPEED = 1
 const RETURN_RESPONSE = 3
 
 /** The planning view: a three-quarter look down from a crane. */
-const CRANE_PITCH = 65 * deg
+const CRANE_PITCH = 60 * deg
 const CRANE_HEIGHT = 55
+/** A lesson under way is watched from this high, looking this far ahead of the car. */
+const FOLLOW_HEIGHT = 30
+const FOLLOW_AHEAD = 8
+/** Farthest the camera backs off while the car waits for a gap. */
+const WIDEST_WAIT = 82
 const CRANE_MAX_HEIGHT = 100
 const CRANE_SECONDS = 1.3
 const CRANE_PITCHES = [35 * deg, 86 * deg] as const
@@ -123,6 +129,8 @@ export class CameraRig {
   private craneGoal = { x: 0, z: 0, yaw: 0, pitch: CRANE_PITCH, distance: 60 }
   private crane = { ...this.craneGoal }
   private craneHome = { x: 0, y: 0, z: 0 }
+  private framed = { x: 0, z: 0, distance: 60 }
+  private following = false
   private driveEye = new THREE.Vector3()
   private driveTurn = new THREE.Quaternion()
 
@@ -156,10 +164,36 @@ export class CameraRig {
     Object.assign(this.crane, this.craneGoal)
   }
 
-  /** Slides the planning view along with something that moves. */
-  craneTo(x: number, z: number): void {
-    this.craneGoal.x = x
-    this.craneGoal.z = z
+  /** Lifts the camera to the closest view that shows every spot. */
+  raiseOver(spots: readonly { x: number; z: number }[], y: number, yaw: number): void {
+    this.craneUp = true
+    Object.assign(this.craneGoal, fitCrane(spots, yaw, CRANE_PITCH, this.camera.fov * deg, this.camera.aspect, FOLLOW_HEIGHT / Math.sin(CRANE_PITCH)),
+      { pitch: CRANE_PITCH })
+    this.craneHome = { x: this.craneGoal.x, y, z: this.craneGoal.z }
+    this.framed = { x: this.craneGoal.x, z: this.craneGoal.z, distance: this.craneGoal.distance }
+    this.following = false
+    Object.assign(this.crane, this.craneGoal)
+  }
+
+  /** Comes down close and goes along with a car, looking a little ahead of it. */
+  craneFollow({ x, z, heading }: { x: number; z: number; heading: number }): void {
+    if (!this.following) {
+      this.following = true
+      this.craneGoal.distance = Math.min(this.framed.distance, FOLLOW_HEIGHT / Math.sin(this.craneGoal.pitch))
+    }
+    this.craneGoal.x = x + Math.sin(heading) * FOLLOW_AHEAD
+    this.craneGoal.z = z + Math.cos(heading) * FOLLOW_AHEAD
+  }
+
+  /** Backs off to the view `raiseOver` chose, to show who is coming. Stays near `at` if that view is too far off. */
+  craneBack(at: { x: number; z: number }): void {
+    if (!this.following) return
+    this.following = false
+    const { framed, craneGoal } = this
+    const long = framed.distance > WIDEST_WAIT
+    craneGoal.distance = long ? WIDEST_WAIT : framed.distance
+    craneGoal.x = long ? at.x : framed.x
+    craneGoal.z = long ? at.z : framed.z
   }
 
   /** Swoops back down to the driving view. */

@@ -1,8 +1,13 @@
 import * as THREE from 'three'
-import type { NavApproach, NavLink, Point3, SignalHeadKind, TileNav } from './navTypes.ts'
+import type { NavApproach, NavControl, NavLink, Point3, SignalHeadKind, TileNav } from './navTypes.ts'
 import { leftLight, planSignals, throughLight, type LeftLight, type SignalPlan } from './signalPhases.ts'
+import { signName, StreetSigns, type Blade } from './streetSigns.ts'
 
 const SIGN_HEIGHT = 2.35
+/** Street-name blades: how tall they are on a corner post and on a signal's arm. */
+const BLADE = 0.27
+const ARM_BLADE = 0.46
+const NAMED_STREETS = new Set(['primary', 'secondary', 'tertiary', 'unclassified', 'residential', 'living_street'])
 const HEAD_DEPTH = 0.22
 const LENS_RADIUS = 0.13
 const LENS_GAP = 0.33
@@ -48,6 +53,7 @@ export class IntersectionProps {
   private lamps: Lamp[] = []
   private lenses: { round?: THREE.InstancedMesh; arrow?: THREE.InstancedMesh } = {}
   private color = new THREE.Color()
+  private signs = new StreetSigns()
 
   constructor() {
     const metal = new THREE.MeshLambertMaterial({ color: 0x8c949a })
@@ -58,8 +64,8 @@ export class IntersectionProps {
       stop: { geometry: plate(8, 0.41, Math.PI / 8), material: face(stopFace()) },
       yield: { geometry: plate(3, 0.55, 0), material: face(yieldFace()) },
       housing: { geometry: new THREE.BoxGeometry(1, 1, 1), material: new THREE.MeshLambertMaterial({ color: 0x1c1e20 }) },
-      round: { geometry: new THREE.CircleGeometry(LENS_RADIUS, 14), material: new THREE.MeshBasicMaterial() },
-      arrow: { geometry: leftArrow(), material: new THREE.MeshBasicMaterial() },
+      round: { geometry: new THREE.CircleGeometry(LENS_RADIUS, 14), material: new THREE.MeshBasicMaterial({ toneMapped: false }) },
+      arrow: { geometry: leftArrow(), material: new THREE.MeshBasicMaterial({ toneMapped: false }) },
     }
   }
 
@@ -70,21 +76,44 @@ export class IntersectionProps {
     const links = new Map<string, NavLink>()
     for (const nav of navs) for (const link of nav.links) links.set(link.id, link)
     this.lamps = []
+    const streets = streetEnds(links.values())
+    const blades: Blade[] = []
 
     for (const control of navs.flatMap((nav) => nav.controls)) {
       const plan = control.type === 'traffic_signals' ? planSignals(control) : null
       control.approaches.forEach((approach, index) => {
-        if (plan) this.addSignal(approach, index, plan, links, matrices)
+        const own = links.get(approach.link)?.name
+        const cross = crossStreet(control, approach, own ?? '', streets)
+        if (plan) this.addSignal(approach, index, plan, links, matrices, cross, blades)
         else {
           const [x, y, z] = approach.post
-          matrices.pole.push(rod(x, y, z, x, y + SIGN_HEIGHT + 0.3, z, 0.035))
+          const top = y + SIGN_HEIGHT + (cross && own ? 1.05 : 0.3)
+          matrices.pole.push(rod(x, y, z, x, top, z, 0.035))
+          if (cross && own) nameCorner(blades, x, top, z, cross, approach.facing, signName(own), approach.facing + Math.PI / 2)
           matrices[control.type === 'stop' ? 'stop' : 'yield'].push(facing(x, y + SIGN_HEIGHT, z, approach.facing, 0.06))
         }
       })
     }
 
-    for (const child of [...this.group.children]) (child as THREE.InstancedMesh).dispose()
+    // Quiet corners have no other sign to share a post with.
+    const controlled = new Set(navs.flatMap((nav) => nav.controls.flatMap((control) => control.nodes)))
+    for (const [node, ends] of streets) {
+      if (controlled.has(node)) continue
+      const a = ends[0]
+      const b = ends.find((e) => e.name !== a.name && Math.abs(Math.sin(e.heading - a.heading)) > 0.6)
+      if (!b) continue
+      // The corner between the two streets, just outside both pavements.
+      const x = a.x + Math.sin(a.heading) * (b.reach + 1) + Math.sin(b.heading) * (a.reach + 1)
+      const z = a.z + Math.cos(a.heading) * (b.reach + 1) + Math.cos(b.heading) * (a.reach + 1)
+      const top = a.y + 3.2
+      matrices.pole.push(rod(x, a.y, z, x, top, z, 0.035))
+      nameCorner(blades, x, top, z, a.name, a.heading + Math.PI / 2, b.name, b.heading + Math.PI / 2)
+    }
+    this.signs.show(blades)
+
+    for (const child of [...this.group.children]) if (child instanceof THREE.InstancedMesh) child.dispose()
     this.group.clear()
+    this.group.add(this.signs.mesh)
     this.lenses = {}
     for (const name of Object.keys(matrices) as (keyof typeof matrices)[]) {
       if (!matrices[name].length) continue
@@ -115,7 +144,7 @@ export class IntersectionProps {
 
   private addSignal(
     approach: NavApproach, index: number, plan: SignalPlan, links: Map<string, NavLink>,
-    out: Record<'pole' | 'housing' | 'round' | 'arrow', THREE.Matrix4[]>,
+    out: Record<'pole' | 'housing' | 'round' | 'arrow', THREE.Matrix4[]>, cross: string | null, blades: Blade[],
   ): void {
     const heads = approach.heads ?? []
     if (!heads.length) return
@@ -148,7 +177,54 @@ export class IntersectionProps {
     const ground = last[1] - 5.5
     out.pole.push(rod(poleX, ground, poleZ, poleX, armY + 0.25, poleZ, 0.13))
     out.pole.push(rod(poleX, armY, poleZ, endX, armY, endZ, 0.07))
+    if (cross) {
+      // Hung under the arm between the pole and the last light, or as near as it fits.
+      const half = this.signs.width(cross, ARM_BLADE) / 2
+      const [x, z] = at(last, Math.max(reach / 2, 0.4 + half))
+      blades.push({ name: cross, x: x + frontX * 0.12, y: armY - ARM_BLADE - 0.1, z: z + frontZ * 0.12, facing: front, height: ARM_BLADE })
+    }
   }
+}
+
+interface StreetEnd {
+  name: string
+  /** The junction, and the way the street leaves it. */
+  x: number
+  y: number
+  z: number
+  heading: number
+  reach: number
+}
+
+/** The named streets at every junction, by node. */
+function streetEnds(links: Iterable<NavLink>): Map<string, StreetEnd[]> {
+  const out = new Map<string, StreetEnd[]>()
+  for (const { name, highway, roundabout, from, to, centerline, edges } of links) {
+    if (!name || roundabout || !NAMED_STREETS.has(highway)) continue
+    const reach = Math.max(-edges[0], edges[1])
+    for (const [node, line] of [[from, centerline], [to, [...centerline].reverse()]] as const) {
+      const [x, y, z] = line[0]
+      const far = line.find((p) => Math.hypot(p[0] - x, p[2] - z) > 6) ?? line[line.length - 1]
+      const end = { name: signName(name), x, y, z, heading: Math.atan2(far[0] - x, far[2] - z), reach }
+      const list = out.get(node)
+      if (list) list.push(end)
+      else out.set(node, [end])
+    }
+  }
+  return out
+}
+
+/** The street a driver on this approach is about to cross or turn onto. */
+function crossStreet(control: NavControl, approach: NavApproach, own: string, streets: Map<string, StreetEnd[]>): string | null {
+  const ends = control.nodes.flatMap((node) => streets.get(node) ?? [])
+    .filter((end) => end.name !== signName(own) && Math.abs(Math.sin(end.heading - approach.heading)) > 0.5)
+  return ends[0]?.name ?? null
+}
+
+/** Two blades crossed on top of a post, each lying along the street it names. */
+function nameCorner(blades: Blade[], x: number, top: number, z: number, high: string, highFacing: number, low: string, lowFacing: number): void {
+  blades.push({ name: high, x, y: top - BLADE, z, facing: highFacing, height: BLADE })
+  blades.push({ name: low, x, y: top - 2 * BLADE - 0.03, z, facing: lowFacing, height: BLADE })
 }
 
 /** A thin upright plate whose printed face points along +Z. `turn` spins the polygon within its plane. */

@@ -22,6 +22,8 @@ export interface Lesson {
   place: string
   goal: string
   law: string
+  /** Where the car starts: the middle of its lane in the nav files. A test keeps this true after a rebake. */
+  start: { x: number; z: number; heading: number }
   /** The approach the lesson starts on, and how many meters before its stop line. */
   approach: string
   back: number
@@ -36,8 +38,6 @@ export interface Lesson {
   key: readonly PinKind[]
   /** Starts the clock this many seconds before a light at the start approach turns. */
   light?: { to: 'green' | 'flashing_yellow'; lead: number }
-  /** Meters to slide the view to the right of the route. */
-  aside?: number
   /** Seconds traffic has already been moving when the lesson begins, so the scene is mid-flow. */
   roll?: number
   cars: StagedVehicle[]
@@ -60,16 +60,16 @@ export const LESSONS: readonly Lesson[] = [
   {
     id: 1, tier: 1, title: 'All-Way Stop', place: 'NE 4th St & NE Olney Ave',
     goal: 'Go straight across, in turn.', law: 'ORS 811.260(15)',
-    approach: `${OLNEY}:1`, back: 50, go: ['straight'], length: 85,
+    start: { x: 955.8, z: -1993.2, heading: 1.57 },
+    approach: `${OLNEY}:0`, back: 50, go: ['straight'], length: 85,
     chips: ['fullStop', 'yield', 'mirrors'],
     hint: 'Pin a Full Stop at the white line.',
     watch: 'First to stop goes first. Let the car that stopped before you go, then press GO!',
     key: ['fullStop'],
-    aside: 26,
     cars: [
-      // The map ends just north of here, so everyone comes from the south.
-      { tag: 'first', kind: 'wagon', approach: `${OLNEY}:2`, back: 40, go: ['straight'], speed: 5 },
-      { tag: 'second', kind: 'pickup', approach: `${OLNEY}:2`, back: 56, go: ['straight'], speed: 5 },
+      { tag: 'first', kind: 'wagon', approach: `${OLNEY}:1`, back: 36, go: ['straight'], speed: 4 },
+      { tag: 'second', kind: 'pickup', approach: `${OLNEY}:1`, back: 45, go: ['straight'], speed: 5 },
+      { tag: 'third', kind: 'sedan', approach: `${OLNEY}:2`, back: 48, go: ['straight'], speed: 5 },
     ],
     walkers: [],
     hazards: [
@@ -81,6 +81,7 @@ export const LESSONS: readonly Lesson[] = [
   {
     id: 2, tier: 1, title: '100-Foot Signal & Bike Lane', place: 'NW Colorado Ave & NW Bond St',
     goal: 'Turn right without cutting off the cyclist.', law: 'ORS 811.335 & 811.050',
+    start: { x: -170.2, z: -593.8, heading: -1.56 },
     approach: `${COLORADO}:0`, back: 58, go: ['right'], length: 95,
     chips: ['signalRight', 'bikeLane', 'fullStop'],
     hint: 'Pin Signal Right in the gold stretch, then Check Bike Lane just before the turn.',
@@ -101,6 +102,7 @@ export const LESSONS: readonly Lesson[] = [
   {
     id: 3, tier: 1, title: 'Flashing Yellow Left Arrow', place: 'NE 3rd St & NE Franklin Ave',
     goal: 'Turn left through a gap in oncoming traffic.', law: 'ORS 811.260(13)',
+    start: { x: 884.1, z: -921.8, heading: -3.13 },
     approach: `${FRANKLIN}:3`, back: 58, go: ['left'], length: 100,
     chips: ['signalLeft', 'yield', 'fullStop'],
     hint: 'Pin Signal Left in the gold stretch, then Yield at the line.',
@@ -124,6 +126,7 @@ export const LESSONS: readonly Lesson[] = [
   {
     id: 4, tier: 1, title: 'Two-Lane Roundabout', place: 'Reed Market Rd & Bond St',
     goal: 'Go around to Reed Market Road, the second exit.', law: 'ORS 811.260(16) & 811.400',
+    start: { x: -193.8, z: 755.0, heading: -1.84 },
     approach: REED_EAST, back: 48, go: [2], length: 128,
     chips: ['yield', 'signalRight', 'mirrors'],
     hint: 'Pin Yield at the entry, then Signal Right just after you pass the Bond Street exit.',
@@ -148,6 +151,7 @@ export const LESSONS: readonly Lesson[] = [
   {
     id: 5, tier: 1, title: 'Pedestrian in the Crosswalk', place: 'NW Bond St, downtown',
     goal: 'Let people cross, then carry on.', law: 'ORS 811.028',
+    start: { x: 7.0, z: -1217.2, heading: 2.47 },
     approach: `${BOND_OREGON}:2`, back: 137, go: ['straight'], length: 82,
     chips: ['yield', 'fullStop', 'mirrors'],
     hint: 'Pin Yield (or Full Stop) just before the crosswalk.',
@@ -167,6 +171,7 @@ export const LESSONS: readonly Lesson[] = [
   {
     id: 6, tier: 2, title: 'Downtown Chain', place: 'Franklin Ave → Bond St → Oregon Ave',
     goal: 'Left onto Bond, past the crosswalk, then right onto Oregon.', law: 'ORS 811.335, 811.260 & 811.028',
+    start: { x: -90.9, z: -1197.5, heading: 0.91 },
     approach: `${BOND_FRANKLIN}:0`, back: 50, go: ['left', 'right'], length: 315,
     chips: ['signalLeft', 'signalRight', 'fullStop', 'yield', 'bikeLane', 'mirrors'],
     hint: 'Plan every step: signal and yield for the left, yield at the crosswalk, then signal for the right.',
@@ -194,9 +199,8 @@ export interface Scene {
   goal: { x: number; y: number; z: number; heading: number }
   /** The way through that the lesson has in mind. */
   route: Route
-  /** Between here and `goal` is what the camera should show. */
-  middle: { x: number; z: number }
-  span: number
+  /** What the camera should show: the whole way from the car to the flag. */
+  spots: { x: number; z: number }[]
 }
 
 const legOf = (network: RoadNetwork, approach: string): Leg | undefined => {
@@ -224,19 +228,14 @@ export function sceneFor(network: RoadNetwork, lesson: Lesson): Scene | null {
   const goal = spot()
   route.sample(0, start)
   route.sample(lesson.length, goal)
-  const box = { x0: Infinity, x1: -Infinity, z0: Infinity, z1: -Infinity }
   const p = spot()
+  const spots: Scene['spots'] = []
   for (let s = 0; s <= lesson.length; s += 5) {
     route.sample(s, p)
-    box.x0 = Math.min(box.x0, p.x)
-    box.x1 = Math.max(box.x1, p.x)
-    box.z0 = Math.min(box.z0, p.z)
-    box.z1 = Math.max(box.z1, p.z)
+    spots.push({ x: p.x, z: p.z })
   }
-  return {
-    start, goal, route, middle: { x: (box.x0 + box.x1) / 2, z: (box.z0 + box.z1) / 2 },
-    span: Math.hypot(box.x1 - box.x0, box.z1 - box.z0),
-  }
+  spots.push({ x: goal.x, z: goal.z })
+  return { start, goal, route, spots }
 }
 
 /** The first clock time from `from` on at which the lesson's light is where it should be. */

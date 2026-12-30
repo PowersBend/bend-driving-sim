@@ -18,6 +18,8 @@ export type CoursePhase = 'off' | 'menu' | 'loading' | 'planning' | 'running' | 
 
 export interface LessonCard {
   passed: boolean
+  /** Passed with nothing less than Gold. */
+  gold: boolean
   title: string
   /** One sentence on the timing. */
   timing: string
@@ -55,8 +57,8 @@ export interface CourseHost {
   ready(x: number, z: number): boolean
   /** Puts the car somewhere at rest, and clears its scores in progress. */
   move(x: number, y: number, z: number, heading: number): void
-  /** Lifts the camera to show a stretch of road, slid `aside` meters to its right if there is room. */
-  frame(x: number, y: number, z: number, yaw: number, span: number, aside: number): void
+  /** Lifts the camera to the closest view that shows every spot, with `yaw` up the screen if that fits well. */
+  frame(spots: readonly Spot[], y: number, yaw: number): void
   /** Seats the learner in the car, with the main clock at `time`. */
   seat(time: number): void
   /** The main signal clock. */
@@ -142,8 +144,9 @@ export class TutorialCourse {
     return this.phase === 'planning' || this.phase === 'running' || this.phase === 'card'
   }
 
-  get tier(): 1 | 2 | null {
-    return this.lesson?.tier ?? null
+  /** The car is standing at a pin, waiting for the learner to say GO. */
+  get waiting(): boolean {
+    return this.phase === 'running' && this.driver.waiting
   }
 
   openMenu(): void {
@@ -176,9 +179,9 @@ export class TutorialCourse {
     this.lesson = lesson
     this.spotted.clear()
     this.to('loading')
-    // The map loads around the car, so go to roughly the right place first.
-    const at = SITES[id]
-    this.host.move(at[0], 0, at[1], 0)
+    // The map loads around the car, so it is parked in its lane from the first frame.
+    const { x, z, heading } = lesson.start
+    this.host.move(x, 0, z, heading)
     this.arrive()
   }
 
@@ -284,8 +287,8 @@ export class TutorialCourse {
   // -- inside
 
   private arrive(): void {
-    const at = SITES[this.lesson!.id]
-    if (!this.host.ready(at[0], at[1])) return
+    const { start } = this.lesson!
+    if (!this.host.ready(start.x, start.z)) return
     const scene = sceneFor(this.traffic.network, this.lesson!)
     if (!scene) return
     this.scene = scene
@@ -299,17 +302,19 @@ export class TutorialCourse {
   private setUp(): void {
     const { scene, lesson } = this
     if (!scene || !lesson) return
-    const { start, goal, middle } = scene
+    const { start, goal, spots } = scene
     this.driver.stop()
     this.planner.close()
     this.host.move(start.x, start.y, start.z, start.heading)
     this.stage(0)
     this.card = null
-    this.host.frame(middle.x, start.y, middle.z, lesson.tier === 1 ? start.heading : Math.atan2(goal.x - start.x, goal.z - start.z), scene.span, lesson.aside ?? 0)
     this.planner.start(start, this.plan)
     this.hazards.length = 0
     for (const { tag } of lesson.hazards) this.hazards.push({ tag, x: 0, y: 0, z: 0, found: this.spotted.has(tag) })
     this.followHazards()
+    // Hazards can only be spotted if they are in the picture.
+    const seen = lesson.tier === 1 ? [...spots, ...this.hazards.filter((h) => h.y > -50)] : spots
+    this.host.frame(seen, start.y, lesson.tier === 1 ? start.heading : Math.atan2(goal.x - start.x, goal.z - start.z))
     this.to('planning')
   }
 
@@ -392,12 +397,13 @@ export class TutorialCourse {
       lines.push({ tier: 'yellow', title: `Left out: ${left.join(', ')}`, note: 'The car does only what you plan. Press Retry and add it.', citation: lesson.law })
     }
     const passed = arrived && !bad && !left.length
+    const gold = passed && !lines.some((l) => l.tier !== 'gold')
     const locked = this.isLocked(6)
     if (passed) this.markPassed(lesson.id)
     const next = LESSONS.find((l) => l.id > lesson.id && !this.isLocked(l.id))
     this.card = {
-      passed, lines, timing: this.timing(arrived), lesson: lesson.lesson,
-      title: passed ? (lines.some((l) => l.tier === 'green') ? 'Passed!' : 'Oregon Gold!') : 'Almost! Here is what to change.',
+      passed, gold, lines, timing: this.timing(arrived), lesson: lesson.lesson,
+      title: passed ? (gold ? 'Oregon Gold!' : 'Passed!') : 'Almost! Here is what to change.',
       spotted: this.spotted.size, hazards: lesson.hazards.length,
       next: next?.id ?? null, unlocked: locked && !this.isLocked(6),
     }
@@ -450,11 +456,6 @@ export class TutorialCourse {
       current: lesson && { id: lesson.id, tier: lesson.tier, title: lesson.title, place: lesson.place, goal: lesson.goal, law: lesson.law },
     })
   }
-}
-
-/** Roughly where each lesson is, so the right part of the map loads. */
-const SITES: Record<number, readonly [number, number]> = {
-  1: [975, -1993], 2: [-190, -592], 3: [880, -945], 4: [-215, 745], 5: [40, -1260], 6: [-75, -1190],
 }
 
 function load(): number[] {

@@ -37,7 +37,7 @@ interface Marker {
 export class PlanOverlay {
   readonly group = new THREE.Group()
   private heightAt: HeightAt
-  private paint = new THREE.MeshBasicMaterial({
+  private paint = new THREE.MeshBasicMaterial({ toneMapped: false,
     vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: false,
     polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6,
   })
@@ -119,7 +119,7 @@ export class PlanOverlay {
   private pin(pin: PlanPin, view: PlannerView, driving: boolean): void {
     let marker = this.markers.get(pin.id)
     if (!marker) {
-      marker = { icon: new THREE.Sprite(), label: new THREE.Sprite(new THREE.SpriteMaterial({ depthTest: false, fog: false })), text: '' }
+      marker = { icon: new THREE.Sprite(), label: new THREE.Sprite(new THREE.SpriteMaterial({ toneMapped: false, depthTest: false, fog: false })), text: '' }
       marker.icon.renderOrder = 10
       marker.label.renderOrder = 11
       // The label hangs just below its pin.
@@ -159,7 +159,7 @@ export class PlanOverlay {
     let material = this.icons.get(key)
     if (!material) {
       // Solid ones can be hidden by cars and buildings, as real signs are.
-      material = new THREE.SpriteMaterial({ map: iconPicture(ring, kind), depthTest: solid, depthWrite: false, fog: false })
+      material = new THREE.SpriteMaterial({ toneMapped: false, map: iconPicture(ring, kind), depthTest: solid, depthWrite: false, fog: false })
       this.icons.set(key, material)
     }
     return material

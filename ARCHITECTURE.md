@@ -27,6 +27,11 @@ modes/TextbookDriverAI --DriveInput--> its own VehiclePhysics
 | `scripts/build_nordic_cx90.py` | Stage 2 | Blender script that builds and checks `public/models/nordic_cx90.glb` |
 | `scripts/bake_bend_tiles.py` | Stage 3 | Bakes OpenStreetMap and elevation data into `public/tiles/` and `cascades_horizon.glb` |
 | `src/world/TileStreamer.ts` | Stage 3 | Loads the 3x3 tiles around the car; answers ground-height queries |
+| `scripts/build_traffic_fleet.py` | Stage 7B | Blender script that builds `public/models/traffic/` |
+| `src/world/environment.ts` | Stage 7B | Sky picture for reflections, and the river's rippling material |
+| `src/world/streetSigns.ts` | Stage 7B | Street-name blades: one shared picture, one mesh |
+| `src/world/craneFit.ts` | Stage 7B | Closest tilted view that keeps the car, junction and flag on screen |
+| `src/world/personModel.ts`, `loadTrafficModels.ts` | Stage 7B | Jointed low-poly people; loads the traffic models |
 | `src/world/HorizonRing.ts` | Stage 3 | Sky dome and Cascades skyline that follow the camera |
 | `src/world/navTypes.ts` | Stage 3 | Types for the tile nav files |
 | `src/world/cityMap.ts` | Stage 3 | Whole-city roads and landmarks for the map, and click-to-road spawn picking |
@@ -73,15 +78,20 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - `nordic_cx90.glb` is generated, so edit `scripts/build_nordic_cx90.py` rather than the model. Its dimensions must match `src/physics/vehicles.ts`. To rebuild (Blender 4.0 or newer):
   `blender --background --factory-startup --python-exit-code 1 --python scripts/build_nordic_cx90.py`
 - `src/main.ts` shows the placeholder SUV until the `.glb` loads, and keeps it if loading fails.
+- **Traffic models** are generated too: edit `scripts/build_traffic_fleet.py` and run it the same way (add `-- --preview folder` for pictures). Its `SIZES` must match `KINDS` in `trafficModels.ts`. The `Paint` material takes each car's color; wheels and working lamps are drawn by `TrafficManager`. The simple box shapes stay as the fallback.
 - `Dash_GPS_Screen` is one 16:9 quad with its own material and 0-1 UVs. To draw on it, set a `CanvasTexture` with `flipY = false` and `colorSpace = SRGBColorSpace` as its map.
-- `Dash_Mascot` is optional, so code must handle it being absent. `loadVehicleModel` hides it on load; a Gold score will unlock it later. Leave it out with `INCLUDE_MASCOT = False` in the script.
+- `Dash_Mascot` is optional, so code must handle it being absent. `loadVehicleModel` hides it on load; an all-Gold lesson or a 100% report card shows it until the page is reloaded. Leave it out with `INCLUDE_MASCOT = False` in the script.
 
 ## World map
 - **Frame:** +X east, +Y up, +Z south. Heading 0 faces south and grows toward east.
 - **Rebuild:** `pip install -r scripts/requirements.txt`, then `python scripts/bake_bend_tiles.py`. Edit the script, never the tiles. Downloads are cached in `scripts/.cache/`; delete it to fetch newer map data.
 - **Expand:** widen `BOUNDS` in the script and rebake. Never change `ORIGIN`, because tile numbers count from it.
-- **Tile meshes:** `Ground`, `Surfaces`, `Roads`, `Markings` and `Buildings`, all vertex-colored. `TileStreamer` gives them shared materials.
+- **Tile meshes:** `Ground`, `Surfaces`, `Water`, `Sidewalks`, `Roads`, `Markings` and `Buildings`, all vertex-colored. `TileStreamer` gives them shared materials.
 - **Nav files:** a link appears whole in every tile it touches, so merge tiles by link `id`. Controls, crosswalks, signal zones and building outlines appear once.
+- **Sidewalks** stand 0.15 m above the road, stop at driveways and slope down to every crosswalk. `TileStreamer.heightAt` reads their triangles, so tires and feet meet what is drawn.
+- **Water** lies 0.6 m down, in a bed cut into the ground. Its outlines are in the nav files' `water`, minus every road that crosses, and stop the car like building walls.
+- **Divided all-way stops:** two all-way junctions less than 15 m apart, such as NE 4th & Olney, become one control with no sign in the middle.
+- **After a rebake,** run `npm test`: it checks that each lesson's `start` is still in the middle of its lane and that its approach ids still work.
 - **Crosswalks:** mapped ones, plus an unmarked one on each street leg of a junction that has none and is crossed by a differently named street, since Oregon law puts a crosswalk at every intersection. The added ones never move a stop line.
 - **Building outlines:** the walls as drawn, simplified. Open canopies (`building=roof`) are left out, so they can be driven under.
 - **Guesses:** OpenStreetMap often omits lane counts, speed limits and turn lanes. Filled-in values have a source of `inferred`, and scoring must not penalize a driver on those alone. Flashing yellow arrows are inferred unless an override confirms them.
@@ -94,6 +104,7 @@ Coordinates and mesh names are defined in [CLAUDE.md](CLAUDE.md). In addition:
 - `main.ts` calls `rules.step` once per physics step, so `rewind` restores both together and takes back scores from the rewound seconds. Signals run on the same clock.
 - **Signals:** 90-130 ft is Gold, 50-200 ft is Green, and any other matching signal is Yellow. No signal, or one that starts mid-turn, is Red. The law asks for at least 100 ft, so the coach says so below that. If the last turn left under 90 ft of road, the thresholds scale to the room there was.
 - **Stops:** judged from 6 m before the line to 3 m past it. Any roll under 5 mph is Yellow. Turning on red after a stop is legal (ORS 811.360): right, or left onto a one-way street.
+- **Approach memory:** a stop behind the line, or a signal still on within 15 m of the junction, counts until that junction is behind the car, even if the driver pauses again or the signal clicks off. Signaling the other way, canceling farther back, or not yielding is still marked down.
 - **Not graded:** turns into driveways and parking lots, and lane changes on roads whose lanes are inferred. Inferred signals and arrows never score Red.
 - **Yielding:** `TrafficManager` is the `TrafficQuery` and `PedestrianManager` the `PedestrianQuery` passed to `OregonRulesEngine`. Without them, flashing yellow turns and crosswalks are not graded, and roundabouts are graded on the exit signal only.
 - **Crosswalks (ORS 811.028):** someone counts when in the car's lane or the one beside it, or within 6 ft when turning at a pedestrian signal. The far side of a safety island does not count. Someone who steps out too late to stop for is not graded.
@@ -131,9 +142,12 @@ It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and
 - `TextbookDriverAI.startLesson` drives the plan literally: it obeys lights and keeps its distance in its lane, but stops, yields and signals only where pinned. Stop, Yield and Check Bike Lane pins are gates that wait for GO.
 - The run ends before anyone could touch, so a lesson never shows a crash.
 - Passing needs the flag reached, no Yellow or Red, and no key pin left out. Lesson 6 unlocks after lessons 1 to 5. Progress is in `localStorage` under `bend-sim.course`.
-- The all-way stop (NE 4th & Olney) is the only one in the baked area and sits at its north edge, so its traffic comes from the south.
+- The camera plans from the closest view that fits the car, junction, flag and hazards, follows at 30 m while the car moves, and backs off while it waits for GO, so the gap can be judged.
 
 **Instructor / Exam.** `planExam` searches the whole city's nav files for the shortest route through a stop sign, a flashing yellow left from 3rd Street, and the Reed Market & Bond roundabout. More than 25 m off the route, it replans what is left. Guided gives feedback as usual; Exam holds it until the report card. A pass needs the whole route, 80% or more, and no Red. "Watch Ghost Replay" is not a recording: the textbook driver takes the same stretch in live traffic, on its own clock.
+
+## Lighting
+Filmic (ACES) tone mapping with soft shadows. `environment.ts` paints one sky, with rooftops and pines, that shiny materials reflect; it does not reflect live buildings. Lamps, overlays and the painted sky set `toneMapped: false` to keep their exact colors.
 
 ## Planned systems
 - **HUD layers:** three event-driven layers totaling under 15% of the screen, clear of the center windshield.
@@ -146,5 +160,6 @@ It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and
 5. **Stage 5, a living town:** traffic, cyclists, pedestrians, solid buildings and the Ghost Instructor.
 6. **Stage 6:** the Sketch-to-Spline planner.
 7. **Stage 7, modes:** intersection tutorials, the guided route and exam with a report card, and the mode switch.
+   **Stage 7B:** closer tutorial camera, approach memory, sculpted traffic and people, street signs, curbs, the river, and lighting.
 8. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
 9. **Release:** GitHub Pages hosting with offline PWA support.

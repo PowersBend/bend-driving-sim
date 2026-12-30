@@ -1,7 +1,9 @@
+import * as THREE from 'three'
 import { describe, expect, it } from 'vitest'
 import { EventBus, type PinKind } from '../../events.ts'
 import { PHYSICS_DT } from '../../physics/VehiclePhysics.ts'
 import { NORDIC_CX90 } from '../../physics/vehicles.ts'
+import { fitCrane } from '../../world/craneFit.ts'
 import type { TileNav } from '../../world/navTypes.ts'
 import { PedestrianManager } from '../../world/PedestrianManager.ts'
 import { TrafficManager } from '../../world/TrafficManager.ts'
@@ -131,6 +133,52 @@ describe('the lessons', () => {
       expect(lessonWith(id, 0).seen.view!.card!.passed).toBe(false)
     })
   }
+})
+
+describe('where lessons start', () => {
+  const { traffic: { network } } = setup()
+  const roads = new Map(tiles.flatMap((t) => t.links).map((l) => [l.id, l]))
+  it.each(LESSONS.map((l) => [l.id, l] as const))('lesson %i starts in the middle of its lane, facing along it', (_, lesson) => {
+    const { start } = sceneFor(network, lesson)!
+    // The spot written in the lesson is the one the map works out.
+    expect(Math.hypot(start.x - lesson.start.x, start.z - lesson.start.z)).toBeLessThan(0.1)
+    expect(Math.abs(Math.sin(start.heading - lesson.start.heading))).toBeLessThan(0.01)
+    // And that is on a baked lane, going its way.
+    let best = { off: Infinity, turn: 0 }
+    for (const link of roads.values()) {
+      for (const lane of link.lanes) {
+        for (let i = 1; i < lane.points.length; i++) {
+          const [a, b] = [lane.points[i - 1], lane.points[i]]
+          const [dx, dz] = [b[0] - a[0], b[2] - a[2]]
+          const t = Math.max(0, Math.min(1, ((lesson.start.x - a[0]) * dx + (lesson.start.z - a[2]) * dz) / (dx * dx + dz * dz || 1)))
+          const off = Math.hypot(lesson.start.x - a[0] - t * dx, lesson.start.z - a[2] - t * dz)
+          if (off < best.off) best = { off, turn: Math.atan2(dx, dz) - lesson.start.heading }
+        }
+      }
+    }
+    expect(best.off).toBeLessThan(0.1)
+    expect(Math.cos(best.turn)).toBeGreaterThan(0.999)
+  })
+
+  // Wide desktop, tablet and upright phone.
+  it.each([16 / 9, 4 / 3, 9 / 19.5])('the camera shows the car, junction and flag at aspect %f', (aspect) => {
+    const fov = aspect < 1 ? 85 : 55
+    for (const lesson of LESSONS) {
+      const { spots, start } = sceneFor(network, lesson)!
+      const pitch = Math.PI / 3
+      const view = fitCrane(spots, start.heading, pitch, (fov * Math.PI) / 180, aspect, 30 / Math.sin(pitch))
+      const camera = new THREE.PerspectiveCamera(fov, aspect, 0.1, 2000)
+      const flat = view.distance * Math.cos(pitch)
+      camera.position.set(view.x - Math.sin(view.yaw) * flat, view.distance * Math.sin(pitch), view.z - Math.cos(view.yaw) * flat)
+      camera.lookAt(view.x, 0, view.z)
+      camera.updateMatrixWorld()
+      for (const { x, z } of spots) {
+        const p = new THREE.Vector3(x, 0, z).project(camera)
+        expect(Math.max(Math.abs(p.x), Math.abs(p.y)), `lesson ${lesson.id}`).toBeLessThan(0.9)
+      }
+      if (aspect > 1.5 && lesson.tier === 1) expect(camera.position.y, `lesson ${lesson.id}`).toBeLessThan(75)
+    }
+  })
 })
 
 describe('the course', () => {

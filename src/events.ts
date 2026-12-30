@@ -145,7 +145,7 @@ export type ExamCommand =
   | { type: 'replay'; index: number }
   | { type: 'finish' | 'endReplay' | 'close' | 'again' }
 
-interface EventMap {
+export interface EventMap {
   action: Action
   /** The driver picked a control mode. */
   modeSelected: ControlMode

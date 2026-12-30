@@ -42,7 +42,7 @@ from shapely.ops import unary_union
 # ---------------------------------------------------------------- settings
 
 # Downtown, Pilot Butte, the Reed Market & Bond roundabout and the Parkway.
-BOUNDS = dict(south=44.039, north=44.064, west=-121.325, east=-121.277)
+BOUNDS = dict(south=44.039, north=44.069, west=-121.325, east=-121.277)
 ORIGIN = (44.0470, -121.3135)  # lat, lon. Never change: tile numbers depend on it.
 TILE = 500.0
 
@@ -68,6 +68,11 @@ SIGNAL_DISTANCE = 100 * FEET  # ORS 811.335: signal at least the last 100 feet b
 GRID = 12.5  # ground mesh spacing
 BRIDGE_HEIGHT = 6.0
 RAMP_LENGTH = 150.0
+CURB = 0.15  # sidewalks stand this far above the asphalt
+WALK_WIDTH = 2.0
+CURB_RAMP = 1.6  # meters over which a sidewalk comes down to a crosswalk
+WATER_LEVEL = -0.6
+GROUND = -0.06
 PILOT_BUTTE = (44.0605, -121.2833)
 DOWNTOWN = (44.0553, 44.0612, -121.3185, -121.3095)  # south, north, west, east
 
@@ -84,6 +89,8 @@ WHITE = '#eceae2'
 YELLOW = '#e3ac1f'
 GREEN = '#2f9e58'
 WALL = '#8d8a82'
+CURB_FACE = '#a29e94'
+BANK = '#7d7358'
 GLASS = '#3b4a55'
 
 LAND = {'residential': '#98a070', 'grass': '#7f9c52', 'park': '#7f9c52', 'pitch': '#74984c',
@@ -180,6 +187,33 @@ def add_flat(mesh, geometry, y, color):
         ring = np.where(up[:, None, None], ring, ring[:, ::-1])
         points, index = np.unique(np.round(ring.reshape(-1, 2), 3), axis=0, return_inverse=True)
         mesh.add(np.column_stack([points[:, 0], np.full(len(points), y), points[:, 1]]), index.reshape(-1, 3), color)
+
+
+def add_area(mesh, geometry, height, color):
+    """Like add_flat, with the height and color worked out for each corner from its (n, 2) x/z points."""
+    flat = Mesh()
+    add_flat(flat, geometry, 0.0, WALL)
+    for verts, faces, start in zip(flat.verts, flat.faces, np.cumsum([0] + [len(v) for v in flat.verts])):
+        at = verts[:, [0, 2]]
+        verts[:, 1] = height(at) if callable(height) else height
+        mesh.add(verts, faces - start, color(at) if callable(color) else color)
+
+
+def add_sides(mesh, geometry, top, bottom, color, area, inward=False, where=None):
+    """Upright faces around an area, facing out of it or into it. The edges where a tile was cut are left open."""
+    x0, z0, x1, z1 = area.bounds
+    for poly in polygons(geometry):
+        poly = shapely.orient_polygons(poly)
+        for ring in [poly.exterior, *poly.interiors]:
+            points = np.array(ring.coords)
+            for p, q in zip(points[:-1], points[1:]):
+                if any(abs(p[i] - v) < 1e-3 and abs(q[i] - v) < 1e-3 for i, v in ((0, x0), (0, x1), (1, z0), (1, z1))):
+                    continue
+                if where is not None and not where.intersects(shapely.Point((p + q) / 2)):
+                    continue
+                if inward:
+                    p, q = q, p
+                mesh.quad([p[0], top, p[1]], [q[0], top, q[1]], [q[0], bottom, q[1]], [p[0], bottom, p[1]], color)
 
 
 # ---------------------------------------------------------------- lines
@@ -958,6 +992,23 @@ class Controls:
             self.controls.append(dict(type=kind, nodes=[junction], center=np.array(roads.xz[junction]), source='osm',
                                       approaches=approaches,
                                       all_way=kind == 'stop' and (tagged_all or len(approaches) >= legs >= 3)))
+        self._join_all_ways()
+
+    def _join_all_ways(self):
+        """
+        A divided street gives one all-way stop two junctions a few meters apart. Makes them one control, and
+        drops the signs that would stand between them, in the middle of the intersection.
+        """
+        at = {c['nodes'][0]: c for c in self.controls if c.get('all_way')}
+        near = nx.Graph((l.u, l.v) for l in self.roads.links if l.u in at and l.v in at and l.u != l.v and l.length < 15)
+        for group in nx.connected_components(near):
+            nodes = sorted(group)
+            inside = {l.id for l in self.roads.links if l.u in group and l.v in group}
+            first, rest = at[nodes[0]], [at[n] for n in nodes[1:]]
+            first['approaches'] = [a for n in nodes for a in at[n]['approaches'] if a['link'].id not in inside]
+            first['nodes'] = nodes
+            first['center'] = np.mean([self.roads.xz[n] for n in nodes], axis=0)
+            self.controls = [c for c in self.controls if not any(c is other for other in rest)]
 
     def _roundabouts(self):
         """Every roundabout entry yields, whether or not the map shows the sign."""
@@ -1008,7 +1059,7 @@ class Controls:
 
 
 class Tiles:
-    LAYERS = ('Ground', 'Surfaces', 'Roads', 'Markings', 'Buildings')
+    LAYERS = ('Ground', 'Surfaces', 'Water', 'Sidewalks', 'Roads', 'Markings', 'Buildings')
 
     def __init__(self, tiles):
         self.meshes = {t: {name: Mesh() for name in self.LAYERS} for t in tiles}
@@ -1064,13 +1115,39 @@ def road_polygon(link, extra=0.0, only_flat=True):
     return [LineString(offset(r, middle)[:, [0, 2]]).buffer(half + extra, quad_segs=4) for r in runs]
 
 
-def bake_roads(tiles, roads):
+def curb_ramps(roads, controls):
+    """Where sidewalks come down to a crosswalk: a strip on each side, and how high it is at a point."""
+    out = []
+    for c in controls.crosswalks + controls.unmarked:
+        link = c['link']
+        if link.highway in FREEWAY or not link.main:
+            continue
+        line = straight(link, 'forward', c['s'], -1.2, 1.2)
+        if line is None or line[:, 1].max() > 0.02:
+            continue
+        for edge, out_by in ((link.lo, -1), (link.hi, 1)):
+            near, far = offset(line, edge - out_by * 0.6), offset(line, edge + out_by * (WALK_WIDTH + 0.5))
+            strip = Polygon(np.vstack([near, far[::-1]])[:, [0, 2]])
+            foot, side = offset(line, edge)[0, [0, 2]], (far - near)[0, [0, 2]]
+            side = side / np.hypot(*side)
+            rise = lambda at, foot=foot, side=side: 0.01 + (CURB - 0.01) * np.clip(((at - foot) @ side) / CURB_RAMP, 0, 1)
+            if strip.is_valid:
+                out.append((strip, rise))
+    return out
+
+
+def bake_roads(tiles, roads, controls):
     main = [p for l in roads.links if l.main for p in road_polygon(l)]
     service = [p for l in roads.links if not l.main for p in road_polygon(l)]
-    walks = [p for l in roads.links if l.main and l.highway not in FREEWAY for p in road_polygon(l, 2.0)]
+    walks = [p for l in roads.links if l.main and l.highway not in FREEWAY for p in road_polygon(l, WALK_WIDTH)]
     everything = main + service
     tree, walk_tree = shapely.STRtree(everything), shapely.STRtree(walks)
-    asphalt = {}
+    ramps = curb_ramps(roads, controls)
+    ramp_tree = shapely.STRtree([strip for strip, _ in ramps])
+    # Raised decks are drawn separately, but they cross the river too.
+    decks = [p for l in roads.links if raised(l) for p in road_polygon(l, 1.0, only_flat=False)]
+    deck_tree = shapely.STRtree(decks)
+    asphalt, paved = {}, {}
     for (tx, tz), meshes in tiles.meshes.items():
         area = box(tx * TILE, tz * TILE, (tx + 1) * TILE, (tz + 1) * TILE)
         wide = area.buffer(15)
@@ -1081,12 +1158,19 @@ def bake_roads(tiles, roads):
         walk = walk.buffer(3, quad_segs=3).buffer(-3, quad_segs=3).simplify(0.04).difference(road)
         asphalt[tx, tz] = road.intersection(area)
         add_flat(meshes['Roads'], asphalt[tx, tz], 0.0, ASPHALT)
-        add_flat(meshes['Surfaces'], walk.intersection(area), -0.02, CONCRETE)
+        walk = walk.intersection(area)
+        paved[tx, tz] = unary_union([asphalt[tx, tz], walk, *(decks[i] for i in deck_tree.query(area))])
+        for i in sorted(ramp_tree.query(area, predicate='intersects')):
+            strip, rise = ramps[i]
+            add_area(meshes['Sidewalks'], walk.intersection(strip), rise, CONCRETE)
+            walk = walk.difference(strip)
+        add_flat(meshes['Sidewalks'], walk, CURB, CONCRETE)
+        add_sides(meshes['Sidewalks'], walk, CURB, -0.4, CURB_FACE, area)
     for link in roads.links:
         if raised(link):
             bake_ribbon(tiles, link)
     bake_raised_junctions(tiles, roads)
-    return asphalt
+    return asphalt, paved
 
 
 def bake_ribbon(tiles, link):
@@ -1251,7 +1335,7 @@ def load_features(bbox):
     return list(zip(frame.drop(columns='geometry').to_dict('records'), shapes))
 
 
-def bake_ground(tiles, terrain, features, asphalt):
+def bake_ground(tiles, terrain, features, asphalt, paved):
     land = [(LAND[k], g) for row, g in features if not tag(row, 'building')
             for k in (tag(row, 'leisure') or tag(row, 'landuse'),) if k in LAND]
     land.sort(key=lambda item: -item[1].area)  # small areas win over the large ones around them
@@ -1270,6 +1354,14 @@ def bake_ground(tiles, terrain, features, asphalt):
     colors *= rng.uniform(0.88, 1.08, (gx.size, 1))
     colors = np.clip(colors, 0, 1).reshape(*gx.shape, 3)
 
+    def color_at(points):
+        i, j = (points[:, 0] - terrain.x[0]) / GRID, (points[:, 1] - terrain.z[0]) / GRID
+        i0, j0 = np.clip(i.astype(int), 0, len(terrain.x) - 2), np.clip(j.astype(int), 0, len(terrain.z) - 2)
+        fi, fj = (i - i0)[:, None], (j - j0)[:, None]
+        return ((colors[j0, i0] * (1 - fi) + colors[j0, i0 + 1] * fi) * (1 - fj)
+                + (colors[j0 + 1, i0] * (1 - fi) + colors[j0 + 1, i0 + 1] * fi) * fj)
+
+    shores = {}
     water = [g for row, g in features if tag(row, 'natural') == 'water' or tag(row, 'waterway') == 'riverbank']
     parking = [g for row, g in features if tag(row, 'amenity') == 'parking' and not tag(row, 'building')
                and tag(row, 'parking') not in ('underground', 'multi-storey')]
@@ -1282,16 +1374,33 @@ def bake_ground(tiles, terrain, features, asphalt):
         part = np.s_[j:j + n + 1, i:i + n + 1]
         y = terrain.h[part]
         verts = np.stack([gx[part], y - 0.06, gz[part]], -1).reshape(-1, 3)
-        meshes['Ground'].add(verts, faces, colors[part].reshape(-1, 3))
         area = box(tx * TILE, tz * TILE, (tx + 1) * TILE, (tz + 1) * TILE)
         cells = [box(gx[part][r, k] - GRID, gz[part][r, k] - GRID, gx[part][r, k] + GRID, gz[part][r, k] + GRID)
                  for r, k in np.argwhere(y > 0.01)]
         level = area.difference(unary_union(cells)) if cells else area
-        level = level.difference(asphalt[tx, tz])
-        for shapes, height, color in ((water, -0.045, '#4f7f94'), (parking, -0.035, '#5d5e60')):
-            here = [g for g in shapes if g.intersects(area)]
-            if here:
-                add_flat(meshes['Surfaces'], unary_union(here).intersection(level), height, color)
+        # The river runs in a bed cut into the ground, on under the roads that bridge it.
+        wet = unary_union([g for g in water if g.intersects(area)]).intersection(level).simplify(0.15)
+        wet = unary_union([g for g in polygons(wet) if g.area > 20])
+        keep = faces
+        if not wet.is_empty:
+            shapely.prepare(wet)
+            squares = [box(gx[part][r, k], gz[part][r, k], gx[part][r, k] + GRID, gz[part][r, k] + GRID)
+                       for r in range(n) for k in range(n)]
+            cut_up = shapely.intersects(wet, squares)
+            keep = faces[~np.concatenate([cut_up, cut_up])]
+            dry = unary_union([s for s, hit in zip(squares, cut_up) if hit]).difference(wet)
+            add_area(meshes['Ground'], dry, GROUND, color_at)
+            add_flat(meshes['Water'], wet, WATER_LEVEL, '#4f7f94')
+            add_sides(meshes['Ground'], wet, GROUND, WATER_LEVEL - 0.1, BANK, area, inward=True)
+            add_sides(meshes['Roads'], asphalt[tx, tz], 0.0, -0.4, WALL, area, where=wet)
+        meshes['Ground'].add(verts, keep, colors[part].reshape(-1, 3))
+        # The banks stop the car, except where a road crosses.
+        shores[tx, tz] = [footprint(shapely.orient_polygons(g)) for g in polygons(wet.difference(paved[tx, tz].buffer(0.6)).simplify(0.4))
+                          if g.area > 20]
+        here = [g for g in parking if g.intersects(area)]
+        if here:
+            add_flat(meshes['Surfaces'], unary_union(here).intersection(level).difference(unary_union([asphalt[tx, tz], wet])), -0.035, '#5d5e60')
+    return shores
 
 
 def classify(row, shape, land, tree):
@@ -1511,9 +1620,9 @@ def nav_approach(control, a, index):
     return out
 
 
-def write_nav(tiles, terrain, roads, controls, footprints):
+def write_nav(tiles, terrain, roads, controls, footprints, shores):
     owner = lambda p: (math.floor(p[0] / TILE), math.floor(p[1] / TILE))
-    data = {t: dict(version=1, tile=list(t), links=[], controls=[], crosswalks=[], signalZones=[], buildings=[])
+    data = {t: dict(version=1, tile=list(t), links=[], controls=[], crosswalks=[], signalZones=[], buildings=[], water=shores[t])
             for t in tiles}
     for rings in footprints:
         outer = rings[0]
@@ -1681,9 +1790,9 @@ def bake_tiles():
 
     print('Building meshes...')
     tiles = Tiles(names)
-    asphalt = bake_roads(tiles, roads)
+    asphalt, paved = bake_roads(tiles, roads, controls)
     bake_markings(tiles, roads, controls)
-    bake_ground(tiles, terrain, features, asphalt)
+    shores = bake_ground(tiles, terrain, features, asphalt, paved)
     buildings, footprints = bake_buildings(tiles, terrain, features, roads)
 
     TILE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1691,7 +1800,7 @@ def bake_tiles():
         old.unlink()
     for (tx, tz), meshes in tiles.meshes.items():
         export_glb(meshes, TILE_DIR / f'tile_{tx}_{tz}.glb')
-    write_nav(names, terrain, roads, controls, footprints)
+    write_nav(names, terrain, roads, controls, footprints, shores)
     manifest = dict(
         version=1, tileSize=TILE, origin=dict(lat=ORIGIN[0], lon=ORIGIN[1]), bounds=BOUNDS, tiles=names,
         spawn=find_spawn(roads, controls),

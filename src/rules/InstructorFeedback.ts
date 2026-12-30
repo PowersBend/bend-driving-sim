@@ -6,7 +6,6 @@ const OLD_SETTINGS_KEY = 'bend-sim.feedback'
 const VOICE_VOLUME = 0.45
 /** Names that devices give their better voices, best first. */
 const NATURAL_VOICES = [/natural|neural/i, /premium|enhanced/i, /google us english|samantha/i]
-const MASCOT_KEY = 'bend-sim.mascot'
 /** Older tips are dropped rather than read out long after the moment. */
 const MAX_WAITING = 2
 
@@ -49,8 +48,16 @@ export class InstructorFeedback {
       quiet = phase === 'driving' && kind === 'exam'
     })
     bus.on('guide', (line) => this.say(line))
-    bus.on('reportReady', ({ tier }) => {
+    // The dashboard mascot takes a perfect lesson or a perfect report card, and is earned again each session.
+    let mascot = false
+    const perfect = () => {
+      if (mascot) return
+      mascot = true
+      bus.emit('mascotUnlocked', undefined)
+    }
+    bus.on('reportReady', ({ tier, average, passed }) => {
       if (tier) this.chime(tier)
+      if (passed && average === 100) perfect()
     })
     let course = ''
     bus.on('courseChanged', ({ phase, card }) => {
@@ -59,15 +66,12 @@ export class InstructorFeedback {
         this.say(`${card.title} ${card.timing}`)
       }
       course = phase
+      if (card?.gold) perfect()
     })
     bus.on('score', ({ tier, message }) => {
       if (!quiet) {
         this.chime(tier)
         this.say(message)
-      }
-      if (tier === 'gold' && !load(MASCOT_KEY)) {
-        save(MASCOT_KEY, true)
-        bus.emit('mascotUnlocked', undefined)
       }
     })
     bus.on('scoresRewound', () => this.hush())
@@ -84,10 +88,9 @@ export class InstructorFeedback {
     })
   }
 
-  /** Announces saved settings and unlocks. Call once everything is listening. */
+  /** Announces saved settings. Call once everything is listening. */
   start(): void {
     this.bus.emit('feedbackChanged', this.settings)
-    if (load(MASCOT_KEY)) this.bus.emit('mascotUnlocked', undefined)
   }
 
   private unlock = (): void => {

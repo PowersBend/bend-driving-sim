@@ -4,8 +4,8 @@
  * step back rather than ever being run over.
  */
 import * as THREE from 'three'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { NavApproach, NavCrosswalk, NavLink, TileNav } from './navTypes.ts'
+import { HAIR, HIP, KNEE, LIMBS, personMeshes, SHOULDER, SKIN, ELBOW, TROUSERS, type PersonMeshes } from './personModel.ts'
 import { CURB, isAtIntersection, sidewalkPoint, Sidewalks, type Stretch } from './sidewalks.ts'
 import { leftLight, planSignals, throughLight, type SignalPlan } from './signalPhases.ts'
 import type { Obstacle } from './TrafficManager.ts'
@@ -30,6 +30,10 @@ export interface Pedestrian {
   z: number
   heading: number
   stride: number
+  /** For drawing: the last stride and height shown, and how far the limbs are swinging, from 0 to 1. */
+  drawn?: number
+  shownY?: number
+  gait?: number
   tag?: string
 }
 
@@ -93,27 +97,16 @@ export class PedestrianManager {
   private staged = false
   private stagedUntil = Infinity
   private random: () => number
-  private torso: THREE.InstancedMesh
-  private head: THREE.InstancedMesh
-  private legs: THREE.InstancedMesh
+  /** Set by the wiring: the height of the sidewalk or ramp under a point. */
+  surface: (x: number, z: number, from: number) => number = (_x, _z, from) => from
+  private body: PersonMeshes
   private dummy = new THREE.Object3D()
   private color = new THREE.Color()
 
   constructor(random: () => number = Math.random) {
     this.random = random
-    const lambert = () => new THREE.MeshLambertMaterial({ flatShading: true })
-    const arms = [-0.27, 0.27].map((x) => new THREE.BoxGeometry(0.1, 0.55, 0.14).translate(x, 1.14, 0))
-    this.torso = new THREE.InstancedMesh(mergeGeometries([new THREE.BoxGeometry(0.42, 0.62, 0.24).translate(0, 1.15, 0), ...arms]), lambert(), MAX)
-    this.head = new THREE.InstancedMesh(new THREE.BoxGeometry(0.23, 0.26, 0.23).translate(0, 1.62, 0),
-      new THREE.MeshLambertMaterial({ color: 0xc99b78, flatShading: true }), MAX)
-    // Hinged at the hip, so it can swing.
-    this.legs = new THREE.InstancedMesh(new THREE.BoxGeometry(0.15, 0.84, 0.17).translate(0, -0.42, 0),
-      new THREE.MeshLambertMaterial({ color: 0x2b3240, flatShading: true }), MAX * 2)
-    for (const mesh of [this.torso, this.head, this.legs]) {
-      mesh.count = 0
-      mesh.castShadow = true
-      this.group.add(mesh)
-    }
+    this.body = personMeshes(MAX)
+    this.group.add(...Object.values(this.body))
   }
 
   loadRoads(tiles: Iterable<TileNav>): void {
@@ -421,29 +414,59 @@ export class PedestrianManager {
   }
 
   draw(): void {
-    const dummy = this.dummy
+    const { body, color } = this
     let count = 0
     for (const p of this.people) {
       if (count >= MAX) break
-      dummy.position.set(p.x, p.y, p.z)
-      dummy.rotation.set(0, p.heading, 0, 'YXZ')
-      dummy.updateMatrix()
-      this.torso.setMatrixAt(count, dummy.matrix)
-      this.head.setMatrixAt(count, dummy.matrix)
-      this.torso.setColorAt(count, this.color.setHex(p.color))
-      const swing = Math.sin(p.stride) * 0.5
+      const walking = p.stride !== p.drawn
+      p.drawn = p.stride
+      p.gait = (p.gait ?? 0) + ((walking ? 1 : 0) - (p.gait ?? 0)) * 0.15
+      const ground = this.surface(p.x, p.z, p.y)
+      p.shownY = p.shownY === undefined ? ground : p.shownY + (ground - p.shownY) * 0.25
+      const size = 0.93 + ((p.id * 7) % 10) * 0.013
+      const beat = Math.sin(p.stride)
+      // The hips rise as the legs pass each other.
+      const y = p.shownY + Math.abs(Math.cos(p.stride)) * 0.025 * p.gait
+      this.pose(body.torso, count, p, y, size, 0, 0, 0, 0)
+      this.pose(body.head, count, p, y, size, 0, 0, 0, 0)
+      this.pose(body.hair, count, p, y, size, 0, 0, 0, 0)
+      body.torso.setColorAt(count, color.setHex(p.color))
+      body.head.setColorAt(count, color.setHex(SKIN[p.id % SKIN.length]))
+      body.hair.setColorAt(count, color.setHex(HAIR[(p.id * 5) % HAIR.length]))
       for (let i = 0; i < 2; i++) {
-        const side = 1 - 2 * i
-        dummy.position.set(p.x + Math.cos(p.heading) * 0.11 * side, p.y + 0.84, p.z - Math.sin(p.heading) * 0.11 * side)
-        dummy.rotation.set(swing * side, p.heading, 0, 'YXZ')
-        dummy.updateMatrix()
-        this.legs.setMatrixAt(count * 2 + i, dummy.matrix)
+        const side = i ? -1 : 1
+        const slot = count * 2 + i
+        // Positive angles swing a limb back. Each arm goes with the opposite leg.
+        const thigh = -beat * side * 0.5 * p.gait
+        const bend = (0.1 + 0.75 * Math.max(0, Math.cos(p.stride) * side)) * p.gait
+        const arm = beat * side * 0.42 * p.gait
+        this.pose(body.thigh, slot, p, y, size, side * LIMBS.hipX, HIP, 0, thigh)
+        this.pose(body.shin, slot, p, y, size, side * LIMBS.hipX, HIP - Math.cos(thigh) * (HIP - KNEE), -Math.sin(thigh) * (HIP - KNEE), thigh + bend)
+        const upper = SHOULDER - ELBOW
+        this.pose(body.sleeve, slot, p, y, size, side * LIMBS.shoulderX, SHOULDER, 0, arm)
+        this.pose(body.forearm, slot, p, y, size, side * LIMBS.shoulderX, SHOULDER - Math.cos(arm) * upper, -Math.sin(arm) * upper, arm - 0.12 - 0.3 * p.gait)
+        color.setHex(TROUSERS[(p.id * 3) % TROUSERS.length])
+        body.thigh.setColorAt(slot, color)
+        body.shin.setColorAt(slot, color)
+        body.sleeve.setColorAt(slot, color.setHex(p.color))
+        body.forearm.setColorAt(slot, color.setHex(SKIN[p.id % SKIN.length]))
       }
       count++
     }
-    show(this.torso, count)
-    show(this.head, count)
-    show(this.legs, count * 2)
+    for (const mesh of [body.torso, body.head, body.hair]) show(mesh, count)
+    for (const mesh of [body.thigh, body.shin, body.sleeve, body.forearm]) show(mesh, count * 2)
+  }
+
+  /** Places one part: `left`, `up` and `forward` of the person's feet, tipped by `angle` about its own top. */
+  private pose(mesh: THREE.InstancedMesh, slot: number, p: Pedestrian, y: number, size: number, left: number, up: number, forward: number, angle: number): void {
+    const sin = Math.sin(p.heading)
+    const cos = Math.cos(p.heading)
+    const { dummy } = this
+    dummy.position.set(p.x + (cos * left + sin * forward) * size, y + up * size, p.z + (cos * forward - sin * left) * size)
+    dummy.rotation.set(angle, p.heading, 0, 'YXZ')
+    dummy.scale.setScalar(size)
+    dummy.updateMatrix()
+    mesh.setMatrixAt(slot, dummy.matrix)
   }
 }
 

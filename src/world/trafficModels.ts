@@ -4,14 +4,22 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 
 export type TrafficKind = 'wagon' | 'pickup' | 'sedan' | 'van' | 'bus' | 'cyclist'
 
+/** Meters left of the middle, up, and forward of the vehicle's middle, then width and height. */
+export type Lamp = readonly [x: number, y: number, z: number, w: number, h: number]
+
+export interface VehicleShape {
+  paint: THREE.BufferGeometry
+  detail: THREE.BufferGeometry
+}
+
 export interface KindSpec {
   length: number
   width: number
   wheelRadius: number
   /** Distance between the axles. */
   wheelbase: number
-  /** Tail and signal lamps sit at this height. */
-  lampHeight: number
+  /** The lamps that light up, set into the model's housings. The left one of each pair. */
+  lamps: Record<'brake' | 'rearTurn' | 'frontTurn', Lamp>
   /** How often it appears among motor vehicles. */
   share: number
   colors: number[]
@@ -20,13 +28,26 @@ export interface KindSpec {
 /** Pacific Northwest paint: forest, water, rain and a little rust. */
 const PAINT = [0x2f4a3a, 0x2c4b66, 0x6b7a80, 0xd9dcdd, 0x1f2326, 0x8a2f27, 0x5d6b4a, 0xb8bfc4, 0x3f6b73, 0x9a5b2e]
 
+/** Sizes must match SIZES in scripts/build_traffic_fleet.py. */
 export const KINDS: Record<TrafficKind, KindSpec> = {
-  wagon: { length: 4.86, width: 1.86, wheelRadius: 0.35, wheelbase: 2.75, lampHeight: 0.95, share: 0.36, colors: PAINT },
-  pickup: { length: 5.8, width: 2.03, wheelRadius: 0.4, wheelbase: 3.6, lampHeight: 1.05, share: 0.26, colors: PAINT },
-  sedan: { length: 4.65, width: 1.8, wheelRadius: 0.33, wheelbase: 2.7, lampHeight: 0.85, share: 0.24, colors: PAINT },
-  van: { length: 5.9, width: 2.02, wheelRadius: 0.36, wheelbase: 3.65, lampHeight: 1.0, share: 0.1, colors: [0xe8e9e6, 0xd9dcdd, 0x2c4b66] },
-  bus: { length: 12.2, width: 2.55, wheelRadius: 0.5, wheelbase: 6.2, lampHeight: 1.1, share: 0.04, colors: [0xdfe6e4] },
-  cyclist: { length: 1.8, width: 0.6, wheelRadius: 0.34, wheelbase: 1.05, lampHeight: 0.85, share: 0, colors: [0xd4e634, 0xff7a1f, 0x2aa7d9, 0xe2413a, 0x6a4fa0] },
+  wagon: { length: 4.86, width: 1.86, wheelRadius: 0.35, wheelbase: 2.75, 
+    lamps: { brake: [0.73, 0.95, -2.4, 0.19, 0.12], rearTurn: [0.73, 0.8, -2.4, 0.19, 0.1], frontTurn: [0.62, 0.655, 2.4, 0.24, 0.06] },
+    share: 0.36, colors: PAINT },
+  pickup: { length: 5.8, width: 2.03, wheelRadius: 0.4, wheelbase: 3.6, 
+    lamps: { brake: [0.92, 1.03, -2.89, 0.14, 0.14], rearTurn: [0.92, 0.87, -2.89, 0.14, 0.13], frontTurn: [0.74, 0.81, 2.88, 0.26, 0.07] },
+    share: 0.26, colors: PAINT },
+  sedan: { length: 4.65, width: 1.8, wheelRadius: 0.33, wheelbase: 2.7, 
+    lamps: { brake: [0.67, 0.8, -2.3, 0.15, 0.12], rearTurn: [0.52, 0.8, -2.3, 0.12, 0.1], frontTurn: [0.57, 0.565, 2.29, 0.24, 0.05] },
+    share: 0.24, colors: PAINT },
+  van: { length: 5.9, width: 2.02, wheelRadius: 0.36, wheelbase: 3.65, 
+    lamps: { brake: [0.92, 1.28, -2.94, 0.12, 0.2], rearTurn: [0.92, 1.04, -2.94, 0.12, 0.18], frontTurn: [0.71, 0.75, 2.92, 0.24, 0.07] },
+    share: 0.1, colors: [0xe8e9e6, 0xd9dcdd, 0x2c4b66] },
+  bus: { length: 12.2, width: 2.55, wheelRadius: 0.5, wheelbase: 6.2, 
+    lamps: { brake: [1.02, 1.62, -6.08, 0.15, 0.2], rearTurn: [1.02, 1.38, -6.08, 0.15, 0.2], frontTurn: [0.95, 0.69, 6.1, 0.3, 0.09] },
+    share: 0.04, colors: [0xdfe6e4] },
+  cyclist: { length: 1.8, width: 0.6, wheelRadius: 0.34, wheelbase: 1.05, 
+    lamps: { brake: [0, 0.86, -0.45, 0.06, 0.06], rearTurn: [0.09, 0.86, -0.42, 0.05, 0.05], frontTurn: [0.14, 0.95, 0.45, 0.05, 0.05] },
+    share: 0, colors: [0xd4e634, 0xff7a1f, 0x2aa7d9, 0xe2413a, 0x6a4fa0] },
 }
 
 const GLASS = 0x2b3a46
@@ -61,8 +82,8 @@ function colored(parts: [number, Block][]): THREE.BufferGeometry {
 
 const merged = (blocks: Block[]) => mergeGeometries(blocks.map(block))
 
-/** The painted shell, and the glass and trim that keep their own colors. */
-export function bodyGeometry(kind: TrafficKind): { paint: THREE.BufferGeometry; detail: THREE.BufferGeometry } {
+/** Simple boxes that stand in until the real model arrives, and stay if it cannot load: a painted shell, and glass and trim. */
+export function bodyGeometry(kind: TrafficKind): VehicleShape {
   const { length: L, width: W, wheelRadius: r } = KINDS[kind]
   const floor = r * 0.8
   const bumpers: [number, Block][] = [
@@ -118,7 +139,25 @@ export function bodyGeometry(kind: TrafficKind): { paint: THREE.BufferGeometry; 
   }
 }
 
-/** A tire with a light hub bar, so spinning shows. Radius 1, axle along X. */
+/** A thin bicycle tire and rim with wire spokes. Radius 1, axle along X. */
+export function bikeWheelGeometry(): THREE.BufferGeometry {
+  const color = new THREE.Color()
+  const paint = (geometry: THREE.BufferGeometry, hex: number) => {
+    const colors = new Float32Array(geometry.attributes.position.count * 3)
+    color.setHex(hex)
+    for (let i = 0; i < colors.length; i += 3) color.toArray(colors, i)
+    return geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+  }
+  const parts = [
+    paint(new THREE.TorusGeometry(0.95, 0.05, 5, 22).rotateY(Math.PI / 2), 0x17191b),
+    paint(new THREE.TorusGeometry(0.88, 0.03, 4, 22).rotateY(Math.PI / 2), 0xaeb4b9),
+    paint(new THREE.CylinderGeometry(0.07, 0.07, 0.24, 6).rotateZ(Math.PI / 2), 0xaeb4b9),
+  ]
+  for (let i = 0; i < 6; i++) parts.push(paint(new THREE.BoxGeometry(0.014, 1.76, 0.014).rotateX((i * Math.PI) / 6), 0xc4c9cd))
+  return mergeGeometries(parts)
+}
+
+/** A tire with rounded shoulders on a five-spoke wheel, so spinning shows. Radius 1, axle along X. */
 export function wheelGeometry(): THREE.BufferGeometry {
   const color = new THREE.Color()
   const paint = (geometry: THREE.BufferGeometry, hex: number) => {
@@ -127,8 +166,14 @@ export function wheelGeometry(): THREE.BufferGeometry {
     for (let i = 0; i < colors.length; i += 3) color.toArray(colors, i)
     return geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
   }
-  return mergeGeometries([
-    paint(new THREE.CylinderGeometry(1, 1, 0.62, 12).rotateZ(Math.PI / 2), 0x141618),
-    paint(new THREE.BoxGeometry(0.66, 1.15, 0.24), 0xaeb4b9),
-  ])
+  const profile = [[0.68, -0.3], [0.9, -0.33], [1, -0.24], [1, 0.24], [0.9, 0.33], [0.68, 0.3]].map(([r, w]) => new THREE.Vector2(r, w))
+  const parts = [
+    paint(new THREE.LatheGeometry(profile, 18).rotateZ(Math.PI / 2), 0x17191b),
+    paint(new THREE.CylinderGeometry(0.69, 0.69, 0.46, 18).rotateZ(Math.PI / 2), 0x25282b),
+    paint(new THREE.CylinderGeometry(0.17, 0.17, 0.6, 8).rotateZ(Math.PI / 2), 0xb4babf),
+  ]
+  for (let i = 0; i < 5; i++) {
+    parts.push(paint(new THREE.BoxGeometry(0.56, 0.6, 0.15).translate(0, 0.38, 0).rotateX((i * 2 * Math.PI) / 5), 0xb4babf))
+  }
+  return mergeGeometries(parts)
 }

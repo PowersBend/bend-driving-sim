@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { waterMaterial } from './environment.ts'
 import type { TileManifest, TileNav } from './navTypes.ts'
 
 const FOLDER = 'tiles/'
@@ -16,9 +17,13 @@ const roadPaint = (offset: number) => new THREE.MeshLambertMaterial({
   vertexColors: true, flatShading: true, polygonOffset: offset !== 0, polygonOffsetFactor: offset, polygonOffsetUnits: offset,
 })
 /** Stacked layers sit centimeters apart, so depth offsets stop them flickering in the distance. */
+/** Seconds, for the ripples on the river. */
+const rippleTime = { value: 0 }
 const LAYERS: Record<string, { material: THREE.Material; casts: boolean }> = {
   Ground: { material: roadPaint(6), casts: false },
   Surfaces: { material: roadPaint(3), casts: false },
+  Water: { material: waterMaterial(rippleTime), casts: false },
+  Sidewalks: { material: roadPaint(0), casts: false },
   Roads: { material: roadPaint(0), casts: true },
   Markings: { material: roadPaint(-3), casts: false },
   Buildings: { material: roadPaint(0), casts: true },
@@ -31,6 +36,7 @@ interface Tile {
   nav: TileNav
   /** Sloped or raised road pieces, 8 numbers each: x0 y0 z0 x1 y1 z1 left right. */
   ramps: Float32Array
+  curbs: Curbs | null
 }
 
 /** Keeps the 3x3 map tiles around the car loaded and answers questions about the ground. */
@@ -54,7 +60,8 @@ export class TileStreamer {
       new THREE.PlaneGeometry(2400, 2400).rotateX(-Math.PI / 2),
       new THREE.MeshLambertMaterial({ color: 0xa29a76, polygonOffset: true, polygonOffsetFactor: 8, polygonOffsetUnits: 8 }),
     )
-    this.backdrop.position.y = -0.6
+    // Below the river, which is cut into the ground.
+    this.backdrop.position.y = -1
     this.group.add(this.backdrop)
   }
 
@@ -87,7 +94,8 @@ export class TileStreamer {
     return true
   }
 
-  update(x: number, z: number): void {
+  update(x: number, z: number, seconds: number): void {
+    rippleTime.value = seconds
     if (!this.manifest) return
     this.backdrop.position.x = x
     this.backdrop.position.z = z
@@ -124,6 +132,8 @@ export class TileStreamer {
       const y = r[i + 1] + t * (r[i + 4] - r[i + 1])
       if (y > best && y <= from + MAX_STEP) best = y
     }
+    const curb = tile.curbs ? tile.curbs.heightAt(x, z) : 0
+    if (curb > best && curb <= from + MAX_STEP) best = curb
     return best
   }
 
@@ -176,7 +186,7 @@ export class TileStreamer {
       ])
       prepare(scene)
       if (this.wanted(tx, tz)) {
-        this.tiles.set(id, { tx, tz, scene, nav, ramps: collectRamps(nav) })
+        this.tiles.set(id, { tx, tz, scene, nav, ramps: collectRamps(nav), curbs: Curbs.from(scene, tx * this.manifest!.tileSize, tz * this.manifest!.tileSize, this.manifest!.tileSize) })
         this.group.add(scene)
         this.navVersion++
       } else {
@@ -210,6 +220,79 @@ export class TileStreamer {
     const north = heights[at] + (heights[at + 1] - heights[at]) * (i - i0)
     const south = heights[at + cells + 1] + (heights[at + cells + 2] - heights[at + cells + 1]) * (i - i0)
     return north + (south - north) * (j - j0)
+  }
+}
+
+const CURB_CELL = 10
+
+/** Looks up the height of the raised sidewalks from their own triangles, so tires and feet meet what is drawn. */
+class Curbs {
+  private x0: number
+  private z0: number
+  private across: number
+  /** x, y, z of three corners each. */
+  private corners: Float32Array
+  /** The triangles over each square: those of square i are `list[starts[i]]` up to `list[starts[i + 1]]`. */
+  private starts: Int32Array
+  private list: Int32Array
+
+  static from(scene: THREE.Object3D, x0: number, z0: number, size: number): Curbs | null {
+    const mesh = scene.getObjectByName('Sidewalks')
+    return mesh instanceof THREE.Mesh ? new Curbs(mesh.geometry as THREE.BufferGeometry, x0, z0, size) : null
+  }
+
+  private constructor(geometry: THREE.BufferGeometry, x0: number, z0: number, size: number) {
+    this.x0 = x0
+    this.z0 = z0
+    this.across = Math.ceil(size / CURB_CELL)
+    const { position } = geometry.attributes
+    const index = geometry.index!
+    const corners: number[] = []
+    for (let i = 0; i < index.count; i += 3) {
+      const [a, b, c] = [index.getX(i), index.getX(i + 1), index.getX(i + 2)]
+      const area = (position.getX(b) - position.getX(a)) * (position.getZ(c) - position.getZ(a))
+        - (position.getX(c) - position.getX(a)) * (position.getZ(b) - position.getZ(a))
+      // The upright faces have no area from above.
+      if (Math.abs(area) < 1e-4) continue
+      for (const v of [a, b, c]) corners.push(position.getX(v), position.getY(v), position.getZ(v))
+    }
+    this.corners = new Float32Array(corners)
+    const cells: number[][] = Array.from({ length: this.across ** 2 }, () => [])
+    const cell = (meters: number, from: number) => Math.max(0, Math.min(this.across - 1, Math.floor((meters - from) / CURB_CELL)))
+    for (let t = 0; t < corners.length; t += 9) {
+      const xs = [corners[t], corners[t + 3], corners[t + 6]]
+      const zs = [corners[t + 2], corners[t + 5], corners[t + 8]]
+      for (let j = cell(Math.min(...zs), z0); j <= cell(Math.max(...zs), z0); j++) {
+        for (let i = cell(Math.min(...xs), x0); i <= cell(Math.max(...xs), x0); i++) cells[j * this.across + i].push(t)
+      }
+    }
+    this.starts = new Int32Array(cells.length + 1)
+    cells.forEach((list, i) => { this.starts[i + 1] = this.starts[i] + list.length })
+    this.list = Int32Array.from(cells.flat())
+  }
+
+  /** 0 where there is no sidewalk. */
+  heightAt(x: number, z: number): number {
+    const i = Math.floor((x - this.x0) / CURB_CELL)
+    const j = Math.floor((z - this.z0) / CURB_CELL)
+    if (i < 0 || j < 0 || i >= this.across || j >= this.across) return 0
+    const c = this.corners
+    const at = j * this.across + i
+    for (let k = this.starts[at]; k < this.starts[at + 1]; k++) {
+      const t = this.list[k]
+      const ax = c[t]
+      const az = c[t + 2]
+      const abx = c[t + 3] - ax
+      const abz = c[t + 5] - az
+      const acx = c[t + 6] - ax
+      const acz = c[t + 8] - az
+      const area = abx * acz - acx * abz
+      const u = ((x - ax) * acz - acx * (z - az)) / area
+      const v = (abx * (z - az) - (x - ax) * abz) / area
+      if (u < 0 || v < 0 || u + v > 1) continue
+      return c[t + 1] + u * (c[t + 4] - c[t + 1]) + v * (c[t + 7] - c[t + 1])
+    }
+    return 0
   }
 }
 

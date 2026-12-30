@@ -7,7 +7,7 @@ import type { TrafficDensity } from '../events.ts'
 import { follow, projectOn, RoadNetwork, Route, routeAlong, lanesOf, lengthOf, upstream, wrap, type Choice, type Go, type ControlRef, type Leg, type Mark } from './laneGraph.ts'
 import type { NavApproach, NavControl, TileNav } from './navTypes.ts'
 import { leftLight, throughLight } from './signalPhases.ts'
-import { bodyGeometry, KINDS, wheelGeometry, type TrafficKind } from './trafficModels.ts'
+import { bikeWheelGeometry, bodyGeometry, KINDS, wheelGeometry, type Lamp, type TrafficKind, type VehicleShape } from './trafficModels.ts'
 
 export type Movement = 'cross' | 'enterRoundabout' | 'turnLeft' | 'turnOnRed'
 
@@ -137,18 +137,20 @@ export class TrafficManager {
   private random: () => number
   private meshes: Partial<Record<TrafficKind, Meshes>> = {}
   private wheels: THREE.InstancedMesh
+  private bikeWheels: THREE.InstancedMesh
   private lamps: THREE.InstancedMesh
   private dummy = new THREE.Object3D()
   private color = new THREE.Color()
   /** Instances written so far while drawing. */
   private used: Record<TrafficKind, number> = { wagon: 0, pickup: 0, sedan: 0, van: 0, bus: 0, cyclist: 0 }
   private wheelCount = 0
+  private bikeWheelCount = 0
   private lampCount = 0
 
   constructor(random: () => number = Math.random) {
     this.random = random
-    const paint = new THREE.MeshLambertMaterial({ flatShading: true })
-    const detail = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true })
+    const paint = new THREE.MeshStandardMaterial({ roughness: 0.34, metalness: 0.2 })
+    const detail = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.38 })
     for (const kind of Object.keys(KINDS) as TrafficKind[]) {
       const geometry = bodyGeometry(kind)
       const meshes = {
@@ -159,11 +161,21 @@ export class TrafficManager {
       this.group.add(meshes.paint, meshes.detail)
     }
     this.wheels = new THREE.InstancedMesh(wheelGeometry(), detail, MAX_VEHICLES * 4)
-    this.lamps = new THREE.InstancedMesh(new THREE.BoxGeometry(0.3, 0.13, 0.06), new THREE.MeshBasicMaterial(), MAX_VEHICLES * 6)
-    this.group.add(this.wheels, this.lamps)
+    this.lamps = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 0.05), new THREE.MeshBasicMaterial({ toneMapped: false }), MAX_VEHICLES * 6)
+    this.bikeWheels = new THREE.InstancedMesh(bikeWheelGeometry(), detail, MAX_VEHICLES * 2)
+    this.group.add(this.wheels, this.bikeWheels, this.lamps)
     for (const mesh of this.group.children as THREE.InstancedMesh[]) {
       mesh.count = 0
       mesh.castShadow = mesh !== this.lamps
+    }
+  }
+
+  /** Swaps the stand-in boxes for a proper model. */
+  useShape(kind: TrafficKind, shape: VehicleShape): void {
+    const meshes = this.meshes[kind]!
+    for (const part of ['paint', 'detail'] as const) {
+      meshes[part].geometry.dispose()
+      meshes[part].geometry = shape[part]
     }
   }
 
@@ -691,7 +703,7 @@ export class TrafficManager {
   draw(time: number): void {
     const blink = time % 0.7 < 0.35
     for (const kind of KIND_NAMES) this.used[kind] = 0
-    this.wheelCount = this.lampCount = 0
+    this.wheelCount = this.bikeWheelCount = this.lampCount = 0
     const dummy = this.dummy
     for (const v of this.vehicles) {
       const spec = KINDS[v.kind]
@@ -708,10 +720,10 @@ export class TrafficManager {
       const bike = v.kind === 'cyclist'
       const r = spec.wheelRadius
       dummy.rotation.set(v.spin, v.heading, 0, 'YXZ')
-      dummy.scale.set(bike ? 0.07 : r * 0.9, r, r)
+      dummy.scale.set(bike ? r : r * 0.9, r, r)
       const axle = spec.wheelbase / 2
       // A bicycle has one wheel per axle, down the middle.
-      const track = bike ? 0 : spec.width / 2 - r * 0.3
+      const track = bike ? 0 : spec.width / 2 - r * 0.33
       this.wheel(v, axle, track, r)
       this.wheel(v, -axle, track, r)
       if (!bike) {
@@ -720,17 +732,13 @@ export class TrafficManager {
       }
 
       dummy.rotation.set(0, v.heading, 0, 'YXZ')
-      const rear = bike ? -0.62 : -spec.length / 2
-      const front = bike ? 0.55 : spec.length / 2
-      const side = bike ? 0.1 : spec.width / 2 - 0.22
-      const size = bike ? 0.4 : 1
-      const inboard = bike ? 0.02 : -0.3
-      const brake = v.braking ? 0xff2416 : 0x5a120e
+      const { brake, rearTurn, frontTurn } = spec.lamps
+      const red = v.braking ? 0xff2416 : 0x5a120e
       for (let sign = 1; sign >= -1; sign -= 2) {
-        const amber = blink && v.signal === (sign > 0 ? 'left' : 'right') ? 0xffb21a : 0x5c3d0c
-        this.lamp(v, rear, sign * side, brake, size)
-        this.lamp(v, rear - 0.01, sign * (side + inboard), amber, size * 0.8)
-        this.lamp(v, front, sign * side, amber, size * 0.8)
+        const amber = blink && v.signal === (sign > 0 ? 'left' : 'right') ? 0xffb21a : 0x6b480f
+        this.lamp(v, brake, sign, red)
+        this.lamp(v, rearTurn, sign, amber)
+        this.lamp(v, frontTurn, sign, amber)
       }
     }
     for (const kind of KIND_NAMES) {
@@ -738,6 +746,7 @@ export class TrafficManager {
       finish(this.meshes[kind]!.detail, this.used[kind])
     }
     finish(this.wheels, this.wheelCount)
+    finish(this.bikeWheels, this.bikeWheelCount)
     finish(this.lamps, this.lampCount)
   }
 
@@ -751,12 +760,13 @@ export class TrafficManager {
   private wheel(v: Vehicle, forward: number, left: number, y: number): void {
     this.at(v, forward, left, y)
     this.dummy.updateMatrix()
-    this.wheels.setMatrixAt(this.wheelCount++, this.dummy.matrix)
+    if (v.kind === 'cyclist') this.bikeWheels.setMatrixAt(this.bikeWheelCount++, this.dummy.matrix)
+    else this.wheels.setMatrixAt(this.wheelCount++, this.dummy.matrix)
   }
 
-  private lamp(v: Vehicle, forward: number, left: number, hex: number, size: number): void {
-    this.at(v, forward, left, KINDS[v.kind].lampHeight)
-    this.dummy.scale.set(size, size, 1)
+  private lamp(v: Vehicle, [x, y, z, w, h]: Lamp, sign: number, hex: number): void {
+    this.at(v, z, sign * x, y)
+    this.dummy.scale.set(w, h, 1)
     this.dummy.updateMatrix()
     this.lamps.setMatrixAt(this.lampCount, this.dummy.matrix)
     this.lamps.setColorAt(this.lampCount++, this.color.setHex(hex))

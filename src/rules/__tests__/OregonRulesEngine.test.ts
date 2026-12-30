@@ -35,7 +35,7 @@ function town(control: Partial<NavControl> | null, crossOneWay = false): TileNav
     links: ['south'], points: [[0, 0, -38.48], [0, 0, -8]],
   }
   return {
-    version: 1, tile: [0, 0], crosswalks: [], buildings: [], terrain: null, signalZones: [zone],
+    version: 1, tile: [0, 0], crosswalks: [], buildings: [], water: [], terrain: null, signalZones: [zone],
     links: [
       link('south', [0, 0, -200], [0, 0, 0], {
         lanesSource: 'osm', edges: [-3.5, 7],
@@ -186,6 +186,49 @@ describe('stop signs', () => {
 
   it('is Red for pulling out in front of cross traffic', () => {
     expect(new Drive([town({})], { conflict: () => true }).toLine(1, 15).wait(1).go(40, 15).tiers).toEqual(['stopSign:red'])
+  })
+})
+
+describe('approach memory', () => {
+  const creep = (d: Drive) => d.go(2, 3).wait(3)
+
+  it('keeps the stop and the signal through a second pause and a slow turn', () => {
+    const drive = new Drive([town({})]).toLine(105 * FEET, 25).signal('right').toLine(1, 15).wait(1)
+    creep(drive).go(2, 3).go(8, 4, -Math.PI / 2).go(20, 15)
+    expect(drive.tiers).toEqual(['stopSign:gold', 'turnSignal:gold'])
+  })
+
+  it('keeps a signal that clicks off while waiting in the junction', () => {
+    const drive = new Drive([town(null)]).toLine(105 * FEET, 25).signal('left').toLine(0, 15).go(3, 5).signal('off').wait(2)
+    expect(drive.go(3, 5).go(11, 5, Math.PI / 2).go(20, 15).tiers).toEqual(['turnSignal:gold'])
+    const again = new Drive([town(null)]).toLine(105 * FEET, 25).signal('left').toLine(1, 15).signal('off').wait(1).signal('left')
+    expect(again.turnLeft().tiers).toEqual(['turnSignal:gold'])
+  })
+
+  it('keeps a stop made before angling away from the line and coming back', () => {
+    const drive = new Drive([town({})]).toLine(2, 15).wait(1).go(1, 3, 0.9)
+    drive.car.heading = 0
+    drive.car.x = -1.75
+    expect(drive.go(40, 10).tiers).toEqual(['stopSign:gold'])
+  })
+
+  it('does not credit a signal canceled well back, or one for the other way', () => {
+    const early = new Drive([town(null)]).toLine(105 * FEET, 25).signal('right').toLine(20, 20).signal('off').toLine(0, 15)
+    expect(early.turnRight().tiers).toEqual(['turnSignal:red'])
+    const wrong = new Drive([town(null)]).toLine(105 * FEET, 25).signal('right').toLine(5, 20).signal('left').toLine(0, 15)
+    expect(wrong.turnRight().tiers).toEqual(['turnSignal:red'])
+  })
+
+  it('still scores cutting someone off after a good stop', () => {
+    const drive = new Drive([town({})], { conflict: () => true }).toLine(1, 15).wait(1)
+    expect(creep(drive).go(40, 15).tiers).toEqual(['stopSign:red'])
+  })
+
+  it('starts fresh at the next junction', () => {
+    const drive = new Drive([town({})]).toLine(1, 15).wait(1).go(40, 15)
+    Object.assign(drive.car, { x: -1.75, z: -100, heading: 0 })
+    drive.toLine(0, 25).go(40, 25)
+    expect(drive.tiers).toEqual(['stopSign:gold', 'stopSign:red'])
   })
 })
 
@@ -398,7 +441,8 @@ describe('baked Bend signals', () => {
   it('has confirmed flashing yellow arrows on 3rd Street that never flash against cross traffic', () => {
     const controls = tiles.flatMap((t) => t.controls).filter((c) => c.type === 'traffic_signals')
     const confirmed = controls.flatMap((c) => c.approaches).filter((a) => a.leftTurn?.signalSource === 'override')
-    expect(confirmed.length).toBe(10)
+    // Two at each of the six signals on 3rd Street.
+    expect(confirmed.length).toBe(12)
     for (const control of controls) {
       const plan = planSignals(control)
       for (let t = 0; t < plan.cycle; t += 0.5) {

@@ -17,8 +17,8 @@ export class LessonMarkers {
     this.heightAt = heightAt
     const disc = new THREE.Mesh(new THREE.RingGeometry(1.5, 2, 36).rotateX(-Math.PI / 2), paint(0xffcf4a))
     disc.renderOrder = 4
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 6, 8).translate(0, 3, 0), new THREE.MeshBasicMaterial({ color: 0xf4f6f8 }))
-    const cloth = new THREE.Mesh(new THREE.PlaneGeometry(3, 1.9).translate(1.5, 5, 0), new THREE.MeshBasicMaterial({ map: checkers(), side: THREE.DoubleSide }))
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 6, 8).translate(0, 3, 0), new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xf4f6f8 }))
+    const cloth = new THREE.Mesh(new THREE.PlaneGeometry(3, 1.9).translate(1.5, 5, 0), new THREE.MeshBasicMaterial({ toneMapped: false, map: checkers(), side: THREE.DoubleSide }))
     this.flag.add(disc, pole, cloth)
     this.group.add(this.flag)
   }
@@ -51,7 +51,7 @@ export class LessonMarkers {
 }
 
 function paint(color: number): THREE.MeshBasicMaterial {
-  return new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false, side: THREE.DoubleSide, fog: false })
+  return new THREE.MeshBasicMaterial({ toneMapped: false, color, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false, side: THREE.DoubleSide, fog: false })
 }
 
 function checkers(): THREE.CanvasTexture {

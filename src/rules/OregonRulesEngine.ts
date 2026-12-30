@@ -60,6 +60,10 @@ const ADJACENT_REACH = 4.95
 const SIGNAL_TURN_REACH = 1.65 + 6 * FEET
 const WALK_WATCH = 25
 const LANE_SETTLES = 12
+/** A signal still on this close to the junction, in meters, was on for the approach, even if it then clicked off. */
+const SIGNAL_ARRIVES = 15
+/** A stop is remembered until the car has gone this far from where it stopped. */
+const STOP_REMEMBERED = 30
 /** Letting a cyclist by this close to the turn counts as yielding for it. */
 const RIDER_NEAR = 30
 /** A car this far onto the crosswalk has gone through it rather than stopped at it. */
@@ -79,6 +83,11 @@ const freshState = () => ({
   /** The signal was already used for a lane change, so a long one is still correct. */
   signalUsed: false,
   lastTurnOdo: 0,
+  /** The last signal to go off, so one that clicks off while waiting or creeping still counts. */
+  keptSide: 'off' as SignalState,
+  keptFrom: 0,
+  keptTo: 0,
+  keptStopped: false,
 
   // The stop line being approached.
   line: null as ApproachLine | null,
@@ -87,6 +96,11 @@ const freshState = () => ({
   bestHoldBehind: 0,
   slowest: Infinity,
   entered: false,
+  /** A full stop behind the line of `stopFor`. It holds until that junction is behind the car. */
+  stopSatisfied: false,
+  stopFor: '',
+  stopOdo: 0,
+  stopHold: 0,
   /** Waited behind the line for oncoming traffic before turning left. */
   waitedLeft: false,
   through: 'green' as Light,
@@ -101,6 +115,8 @@ const freshState = () => ({
   turn: 'off' as SignalState,
   /** Feet signaled before the line, or NaN for no matching signal when the turn began. */
   turnFeet: NaN,
+  /** The turn was signaled on the approach. It holds until that junction is behind the car. */
+  signalSatisfied: false,
   turnSignalStopped: false,
   turnRoom: Infinity,
   turnConflict: false,
@@ -200,12 +216,7 @@ export class OregonRulesEngine {
     this.history.push(s)
     s.time += dt
     s.odometer += car.speed * dt
-    if (car.signal !== s.signal) {
-      s.signal = car.signal
-      s.signalOdo = s.odometer
-      s.signalStopped = Math.abs(car.speed) < STOPPED
-      s.signalUsed = false
-    }
+    if (car.signal !== s.signal) this.changeSignal(car)
     if (Math.abs(s.time - this.focusAt) > FOCUS_SECONDS) {
       this.focusAt = s.time
       this.road.focus(car.x, car.z)
@@ -225,6 +236,36 @@ export class OregonRulesEngine {
     s.frontZ = z
   }
 
+  private changeSignal(car: DriverSample): void {
+    const s = this.state
+    // One left over from the last turn says nothing about the next.
+    if (s.signal !== 'off' && s.signalOdo >= s.lastTurnOdo) {
+      // The same signal, back on after a pause, is one signal.
+      const resumed = s.keptSide === s.signal && s.signalOdo - s.keptTo < SIGNAL_ARRIVES
+      if (!resumed) {
+        s.keptFrom = s.signalOdo
+        s.keptStopped = s.signalStopped
+      }
+      s.keptSide = s.signal
+      s.keptTo = s.odometer
+    }
+    s.signal = car.signal
+    s.signalOdo = s.odometer
+    s.signalStopped = Math.abs(car.speed) < STOPPED
+    s.signalUsed = false
+  }
+
+  /** Works out the signal for a turn from the whole approach, not just what is blinking as the wheel turns. */
+  private readSignal(side: Side): void {
+    const s = this.state
+    const on = s.signal === side
+    // A signal for the other way misleads everyone, whatever came before it.
+    const kept = s.keptSide === side && (on ? s.signalOdo : s.junctionOdo) - s.keptTo < SIGNAL_ARRIVES && (on || s.signal === 'off')
+    s.signalSatisfied = on || kept
+    s.turnFeet = s.signalSatisfied ? (s.junctionOdo - (kept ? s.keptFrom : s.signalOdo)) / FEET : NaN
+    s.turnSignalStopped = kept ? s.keptStopped : s.signalStopped
+  }
+
   // -- stop signs and red lights
 
   private trackLine(car: DriverSample, x: number, z: number, dt: number): void {
@@ -242,6 +283,11 @@ export class OregonRulesEngine {
       s.hold = s.bestHold = s.bestHoldBehind = 0
       s.slowest = Infinity
       s.entered = s.waitedLeft = false
+      // Back at a line already stopped at, after angling away or backing up.
+      if (s.stopSatisfied && s.stopFor === s.line.approach.id && Math.abs(s.odometer - s.stopOdo) < STOP_REMEMBERED) {
+        s.bestHold = s.bestHoldBehind = s.stopHold
+        s.slowest = 0
+      } else s.stopSatisfied = false
     }
 
     const line = s.line
@@ -258,6 +304,12 @@ export class OregonRulesEngine {
     s.hold = stopped && mustStop ? s.hold + dt : 0
     s.bestHold = Math.max(s.bestHold, s.hold)
     if (gap >= 0) s.bestHoldBehind = Math.max(s.bestHoldBehind, s.hold)
+    if (gap >= 0 && s.hold >= GREEN_HOLD) {
+      s.stopSatisfied = true
+      s.stopFor = line.approach.id
+      s.stopOdo = s.odometer
+      s.stopHold = s.bestHoldBehind
+    }
 
     if (plan && speed < 2 && gap < 6 && s.signal === 'left' && leftLight(plan, index, s.time) === 'flashing_yellow'
       && this.traffic?.conflict(line.approach, 'turnLeft')) s.waitedLeft = true
@@ -273,6 +325,7 @@ export class OregonRulesEngine {
     }
     if (gap > -LINE_AFTER) return
     s.line = null
+    s.stopSatisfied = false
     if (plan) this.enterOnLight(line)
     else this.scoreStopSign(line)
   }
@@ -462,6 +515,7 @@ export class OregonRulesEngine {
     s.junctionOdo = s.odometer
     s.junctionHeading = heading
     s.turn = 'off'
+    s.signalSatisfied = false
     s.turnConflict = false
     s.yielded = false
   }
@@ -474,8 +528,8 @@ export class OregonRulesEngine {
     if (waiting && this.traffic?.conflict(s.light!.approach, 'turnLeft')) s.yielded = true
     if (s.turn === 'off' && amount > TURN_BEGINS) {
       s.turn = bend > 0 ? 'left' : 'right'
-      s.turnFeet = s.signal === s.turn ? (s.junctionOdo - s.signalOdo) / FEET : NaN
-      s.turnSignalStopped = s.signalStopped
+      // Once signaled, straightening up to wait and then turning again keeps the credit.
+      if (!s.signalSatisfied || s.signal !== 'off') this.readSignal(s.turn)
       s.turnRoom = (s.junctionOdo - s.lastTurnOdo) / FEET
       if (s.zone && !s.zone.zone.complete) s.turnRoom = Math.min(s.turnRoom, s.zone.zone.length / FEET)
       // A bend in the road is not a turn across the bike lane.
@@ -507,6 +561,7 @@ export class OregonRulesEngine {
     if (!turned || side === 'off') return
     if (s.zone?.zone.turns.includes(side)) this.scoreSignal('turnSignal', side, s.turnFeet, s.turnRoom, s.turnSignalStopped)
     s.lastTurnOdo = s.odometer
+    s.keptSide = 'off'
     s.linkId = ''
   }
 

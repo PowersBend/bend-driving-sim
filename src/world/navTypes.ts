@@ -126,6 +126,8 @@ export interface TileNav {
   signalZones: NavSignalZone[]
   /** Solid building outlines: each is [outer ring, holes...], and a ring is a flat [x0, z0, x1, z1, ...]. */
   buildings: NavBuilding[]
+  /** Open water, in the same form, leaving out where roads cross it. */
+  water: NavBuilding[]
   /** Ground heights in rows from north to south, (cells + 1) per side. Null means flat at 0. */
   terrain: { cells: number; heights: number[] } | null
 }

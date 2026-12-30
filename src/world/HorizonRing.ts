@@ -16,7 +16,7 @@ export class HorizonRing {
       if (!(mesh instanceof THREE.Mesh)) throw new Error(`${PATH} is missing mesh "${name}"`)
       // Painted first and without depth, so the whole world covers it.
       mesh.material = new THREE.MeshBasicMaterial({
-        vertexColors: true, fog: false, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+        vertexColors: true, toneMapped: false, fog: false, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
       })
       mesh.renderOrder = i - 10
       mesh.frustumCulled = false
