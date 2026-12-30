@@ -128,7 +128,7 @@ const course = new TutorialCourse(DEFAULT_VEHICLE, traffic, pedestrians, planner
     away = true
     placeCar({ x, y, z, heading })
   },
-  frame: (spots, y, yaw) => cameras.raiseOver(spots, tiles.heightAt(spots[0].x, spots[0].z, y), yaw),
+  frame: (spots, y, yaw, hazards) => cameras.raiseOver(spots, tiles.heightAt(spots[0].x, spots[0].z, y), yaw, hazards),
   seat: (time) => {
     rules.skipTo(time)
     home = null
@@ -489,7 +489,10 @@ function groundAt(x: number, y: number): { x: number; z: number; reach: number }
 const gestures = {
   press(x: number, y: number) {
     const spot = groundAt(x, y)
-    if (spot && !course.spot(spot, spot.reach)) planner.press(spot, spot.reach)
+    if (!spot) return false
+    // The car itself always starts a route, even with a hazard close beside it.
+    if (planner.fromCar(spot) > 0.3 && course.spot(spot, spot.reach)) return false
+    return planner.press(spot, spot.reach)
   },
   drag(x: number, y: number) {
     const spot = groundAt(x, y)
@@ -518,7 +521,7 @@ bus.on('plannerChanged', (view) => {
   planOverlay.show(view, planner.path, planner.stroke)
 })
 
-/** The chip being dragged already has a pin on the ribbon. */
+/** The chip being dragged already has a pin on the route. */
 let chipPlaced = false
 bus.on('plannerCommand', (command) => {
   if (command.type === 'arm') planner.arm(command.kind)
@@ -691,7 +694,7 @@ function frame(now: number): void {
   cameras.update(shown, pose, rig, input.look, dt)
   rig.root.visible = replayTime !== replayTime
   planOverlay.update(cameras.camera)
-  markers.update(course.goal, course.hazards, cameras.camera, now)
+  markers.update(course.goal, course.hazards, course.phase === 'planning' && !planner.path ? physics.state : null, cameras.camera, now)
   const route = exam.phase === 'driving' && !planner.open && exam.exam ? exam.exam.path : null
   breadcrumbs.update(route, exam.s, pose.y)
   if (gps.update(now, route, exam.s, shown)) gpsPicture.needsUpdate = true

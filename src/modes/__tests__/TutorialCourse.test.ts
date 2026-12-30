@@ -161,12 +161,28 @@ describe('where lessons start', () => {
   })
 
   // Wide desktop, tablet and upright phone.
+  it('starts lessons 35 to 40 m from the line, with the flag about 25 m past the exit', () => {
+    for (const lesson of LESSONS) {
+      const { route } = sceneFor(network, lesson)!
+      const marks = route.marks.filter((m) => m.s < lesson.length)
+      const walks = marks.filter((m) => m.kind === 'walk')
+      // Lesson 5 is about a crosswalk, the second one it comes to.
+      const line = lesson.id === 5 ? walks[1] : marks.find((m) => m.kind === 'control')!
+      expect(line.s, `lesson ${lesson.id}`).toBeGreaterThan(35)
+      expect(line.s, `lesson ${lesson.id}`).toBeLessThan(40)
+      // The roundabout is left before its exit crosswalk.
+      const past = lesson.length - walks.at(-1)!.s
+      if (lesson.id === 4) expect(past).toBeGreaterThan(5)
+      else expect(Math.abs(past - 25), `lesson ${lesson.id}`).toBeLessThan(3)
+    }
+  })
+
   it.each([16 / 9, 4 / 3, 9 / 19.5])('the camera shows the car, junction and flag at aspect %f', (aspect) => {
     const fov = aspect < 1 ? 85 : 55
     for (const lesson of LESSONS) {
       const { spots, start } = sceneFor(network, lesson)!
       const pitch = Math.PI / 3
-      const view = fitCrane(spots, start.heading, pitch, (fov * Math.PI) / 180, aspect, 30 / Math.sin(pitch))
+      const view = fitCrane(spots, start.heading, pitch, (fov * Math.PI) / 180, aspect, 22 / Math.sin(pitch))
       const camera = new THREE.PerspectiveCamera(fov, aspect, 0.1, 2000)
       const flat = view.distance * Math.cos(pitch)
       camera.position.set(view.x - Math.sin(view.yaw) * flat, view.distance * Math.sin(pitch), view.z - Math.cos(view.yaw) * flat)
@@ -176,7 +192,13 @@ describe('where lessons start', () => {
         const p = new THREE.Vector3(x, 0, z).project(camera)
         expect(Math.max(Math.abs(p.x), Math.abs(p.y)), `lesson ${lesson.id}`).toBeLessThan(0.9)
       }
-      if (aspect > 1.5 && lesson.tier === 1) expect(camera.position.y, `lesson ${lesson.id}`).toBeLessThan(75)
+      const across = spots.map(({ x, z }) => new THREE.Vector3(x, 0, z).project(camera))
+      // The long Tier 2 route runs corner to corner, so only its height is balanced.
+      for (const axis of lesson.tier === 1 ? (['x', 'y'] as const) : (['y'] as const)) {
+        const seen = across.map((p) => p[axis])
+        expect(Math.abs(Math.max(...seen) + Math.min(...seen)) / 2, `lesson ${lesson.id} is centered in ${axis}`).toBeLessThan(axis === 'y' ? 0.13 : 0.2)
+      }
+      if (aspect > 1.5 && lesson.tier === 1) expect(camera.position.y, `lesson ${lesson.id}`).toBeLessThan(62)
     }
   })
 })
@@ -212,6 +234,32 @@ describe('the course', () => {
     for (let i = 0; i < 600; i++) course.step()
     course.retry()
     expect(traffic.vehicles.map((v) => [v.tag, v.x, v.z])).toEqual(first)
+  })
+
+  it('draws only from the car, so a drag anywhere else is free to move the map', () => {
+    const { course, planner, traffic } = setup()
+    course.start(1)
+    const { start, route } = sceneFor(traffic.network, LESSONS[0])!
+    const spot = { x: 0, y: 0, z: 0, heading: 0 }
+    route.sample(25, spot)
+    expect(planner.press(spot, 2)).toBe(false)
+    planner.drag({ x: spot.x + 20, z: spot.z })
+    planner.release()
+    expect(planner.stroke).toHaveLength(0)
+    expect(planner.path).toBeNull()
+    // A tap on the car picks up the pen, and the next stroke may begin anywhere.
+    expect(planner.press(start, 2)).toBe(true)
+    planner.release()
+    expect(planner.press(spot, 2)).toBe(true)
+    for (let s = 28; s <= LESSONS[0].length; s += 3) {
+      route.sample(s, spot)
+      planner.drag(spot)
+    }
+    planner.release()
+    expect(planner.path).not.toBeNull()
+    // Put down again afterwards.
+    route.sample(60, spot)
+    expect(planner.press({ x: spot.x, z: spot.z + 15 }, 2)).toBe(false)
   })
 
   it('credits a hazard only where there is one', () => {

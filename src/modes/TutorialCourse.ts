@@ -57,8 +57,11 @@ export interface CourseHost {
   ready(x: number, z: number): boolean
   /** Puts the car somewhere at rest, and clears its scores in progress. */
   move(x: number, y: number, z: number, heading: number): void
-  /** Lifts the camera to the closest view that shows every spot, with `yaw` up the screen if that fits well. */
-  frame(spots: readonly Spot[], y: number, yaw: number): void
+  /**
+   * Lifts the camera to the closest view that centers and shows every spot, with `yaw` up the screen if that
+   * fits well. Hazards only decide which side to look from.
+   */
+  frame(spots: readonly Spot[], y: number, yaw: number, hazards: readonly Spot[]): void
   /** Seats the learner in the car, with the main clock at `time`. */
   seat(time: number): void
   /** The main signal clock. */
@@ -312,9 +315,7 @@ export class TutorialCourse {
     this.hazards.length = 0
     for (const { tag } of lesson.hazards) this.hazards.push({ tag, x: 0, y: 0, z: 0, found: this.spotted.has(tag) })
     this.followHazards()
-    // Hazards can only be spotted if they are in the picture.
-    const seen = lesson.tier === 1 ? [...spots, ...this.hazards.filter((h) => h.y > -50)] : spots
-    this.host.frame(seen, start.y, lesson.tier === 1 ? start.heading : Math.atan2(goal.x - start.x, goal.z - start.z))
+    this.host.frame(spots, start.y, lesson.tier === 1 ? start.heading : Math.atan2(goal.x - start.x, goal.z - start.z), this.hazards.filter((h) => h.y > -50))
     this.to('planning')
   }
 

@@ -65,6 +65,7 @@ MATERIALS = {
     "Chrome": (0xC9CDD1, 0.50, 0.22, 1.0, False),
     "Glass_Windshield": (0x0B1115, 0.0, 0.06, 0.16, True),
     "Glass_Tinted": (0x080C0F, 0.0, 0.08, 0.58, True),
+    "Glass_Privacy": (0x05080A, 0.0, 0.08, 0.80, True),  # Factory tint, from the rear doors back.
     "Headlight": (0xDDE4E8, 0.25, 0.12, 1.0, False),
     "Lamp_Red": (0x9A0D10, 0.0, 0.22, 1.0, False),
     "Lamp_Clear": (0xD8D5D2, 0.1, 0.2, 1.0, False),
@@ -544,6 +545,49 @@ def rear_glass_edge(z, x_scale=1.0):
     return (x, lerp(-2.325, -2.155, v) + sweep(v) + 0.055 * x_scale ** 2, z)
 
 
+# --------------------------------------------------------------------------- tail lamps
+
+TAIL_LAMP_LOW, TAIL_LAMP_HIGH = 0.83, 1.56
+TAIL_SEAM = (1.135, 1.145)  # A 1 cm black line at the window line.
+TAIL_LAMP_INSIDE = (0.3, -1.6, 1.15)  # Lamp faces point away from here.
+TAIL_AMBER = (0.930, 1.010)
+TAIL_AMBER_ACROSS = (0.14, 0.95)  # 0 is the lamp's front edge, on the side of the car; 1 its inner edge.
+TAIL_ACROSS = [0, 0.14, 0.32, 0.46, 0.60, 0.76, 0.95, 1]
+
+
+def tail_lamp_point(t, z, lift=0.012):
+    """One surface for the whole column, so the wide lower lamp flows into the slim one up the pillar."""
+    low_z = min(z, 1.12)
+    start = s_side(-1.98) + 0.15 * (low_z - TAIL_LAMP_LOW) / 0.317
+    low = surface(lerp(start, s_rear(0.655), t), low_z, lift)
+    high_z = max(z, TAIL_LOW)
+    f = tail_edge(tail_v(high_z))
+    outer = (greenhouse_x(f, high_z), f)
+    glass = rear_glass_edge(high_z)
+    inner = (glass[0] - 0.012, glass[1] - 0.004)
+    out = lift - 0.012
+    bend = ((outer[0] + inner[0]) / 2 + 0.076, (outer[1] + inner[1]) / 2 - 0.076)
+    high = [(1 - t) ** 2 * outer[i] + 2 * t * (1 - t) * bend[i] + t * t * inner[i] + (out, -out)[i] for i in (0, 1)]
+    blend = smooth((z - 1.09) / 0.17)
+    return (lerp(low[0], high[0], blend), lerp(low[1], high[1], blend), z)
+
+
+def tail_lamp(z0, z1, t0=0.0, t1=1.0, lift=0.012):
+    """The part of the column between two heights and two places across it."""
+    zs = [z0] + [z for z in (1.09, 1.18, 1.22, 1.26, 1.36, 1.47) if z0 + 0.004 < z < z1 - 0.004] + [z1]
+    across = [t for t in TAIL_ACROSS if t0 <= t <= t1]
+
+    def inward(p):
+        return (p[0] - 0.03, p[1] + 0.03, p[2])
+
+    rows = [[tail_lamp_point(t, z, lift) for t in across] for z in zs]
+    # Only the outside edges need sides; the parts hide each other's.
+    rows = [([inward(row[0])] if t0 == 0 else []) + row + ([inward(row[-1])] if t1 == 1 else []) for row in rows]
+    if z0 == TAIL_LAMP_LOW:
+        rows.insert(0, [inward(p) for p in rows[0]])
+    return grid(rows)
+
+
 # --------------------------------------------------------------------------- parts
 
 def build_body(collection):
@@ -602,11 +646,13 @@ def build_body(collection):
     # Glass.
     wide = [i / 6 - 1 for i in range(13)]
     body.add(grid([[windshield_point(t, v / 4) for t in wide] for v in range(5)]), "Glass_Windshield", away_from=(0, 0, 0.8))
-    body.add(side_panel((1.08, 0.28), lambda v: lerp(-1.99, -1.80, v) + sweep(v), lift=-0.012, depth=0, columns=8), "Glass_Tinted",
+    # Lighter in the front doors; the change hides behind the B-pillar.
+    body.add(side_panel((1.08, 0.28), (-0.18, -0.18), lift=-0.012, depth=0, columns=4), "Glass_Tinted", mirror=True, away_from=(0, 0, 1.2))
+    body.add(side_panel((-0.18, -0.18), lambda v: lerp(-1.99, -1.80, v) + sweep(v), lift=-0.012, depth=0, columns=5), "Glass_Privacy",
              mirror=True, away_from=(0, 0, 1.2))
     body.add(grid([[(rear_glass_edge(z, abs(t))[0] * (1 if t > 0 else -1 if t < 0 else 0),
                      rear_glass_edge(z, abs(t))[1], z) for t in (-1, -0.66, -0.33, 0, 0.33, 0.66, 1)]
-                   for z in (1.14, 1.27, 1.39, 1.50, 1.61)]), "Glass_Tinted", away_from=(0, 0, 1.2))
+                   for z in (1.14, 1.27, 1.39, 1.50, 1.61)]), "Glass_Privacy", away_from=(0, 0, 1.2))
 
     # Pillars: painted A and D, blacked-out B and C.
     a_low = [(0.785, 1.155, 1.09), (0.872, 1.10, 1.09), (0.884, 1.065, 1.09), (0.815, 1.09, 1.09)]
@@ -630,19 +676,18 @@ def build_body(collection):
     body.add(side_panel((-1.08, -1.07), (-1.18, -1.17), lift=-0.004), "Trim_Black", mirror=True)
     body.add(side_panel(quarter_window, tail_edge, lambda f: belt_z(f) - 0.015, rows=8, back=False), "Paint", mirror=True)
 
-    # Upper tail lamps run up the rear corners, continuing the lower housings.
-    def corner(z):
-        f = tail_edge(tail_v(z))
-        outer = (greenhouse_x(f, z), f, z)
-        inner = rear_glass_edge(z)
-        bulge = ((outer[0] + inner[0]) / 2 + 0.030, (outer[1] + inner[1]) / 2 - 0.030, z)
-        return [outer, bulge, (inner[0] - 0.012, inner[1] - 0.004, z), (inner[0] - 0.02, f + 0.05, z)]
-
-    body.add(loft([corner(z) for z in (1.135, 1.24, 1.34, 1.43, 1.50, 1.56)]), "Lamp_Red", mirror=True)
-    body.add(loft([corner(1.56), corner(1.64)]), "Paint", mirror=True)
-    # The lower housing swells forward around the corner; amber and clear lenses sit in it.
-    body.add(patch(s_side(-1.98), s_rear(0.655), 0.83, 1.147, 0.012, slant=0.15), "Lamp_Red", mirror=True)
-    body.add(patch(s_rear(0.80), s_rear(0.668), 0.846, 0.918, 0.017), "Lamp_Clear", mirror=True)
+    # Tail lamps: one column from the bumper to the roof, broken only by a thin seam. The amber lens
+    # (Signal_*_R) fills the window left in the lower part, so it sits flush.
+    amber_low, amber_high = TAIL_AMBER
+    for part in (tail_lamp(TAIL_LAMP_LOW, amber_low), tail_lamp(amber_low, amber_high, 0, TAIL_AMBER_ACROSS[0]),
+                 tail_lamp(amber_low, amber_high, TAIL_AMBER_ACROSS[1], 1), tail_lamp(amber_high, TAIL_SEAM[0]),
+                 tail_lamp(TAIL_SEAM[1], TAIL_LAMP_HIGH)):
+        body.add(part, "Lamp_Red", mirror=True, away_from=TAIL_LAMP_INSIDE)
+    body.add(tail_lamp(*TAIL_SEAM, lift=0.009), "Seam", mirror=True, away_from=TAIL_LAMP_INSIDE)
+    cap = [[tail_lamp_point(t, z) for t in TAIL_ACROSS] + [(rear_glass_edge(z)[0] - 0.02, tail_edge(tail_v(z)) + 0.05, z)]
+           for z in (TAIL_LAMP_HIGH, 1.64)]
+    body.add(loft(cap), "Paint", mirror=True)
+    body.add(patch(s_rear(0.80), s_rear(0.668), 0.846, 0.918, 0.015), "Lamp_Clear", mirror=True)
 
     # Chrome around the side windows, and a slim rub strip on the doors.
     body.add(side_panel((1.02, 1.00), (-1.80, -1.81), lambda f: belt_z(f) - 0.018, lambda f: belt_z(f) + 0.004, lift=0.006, depth=0.012, columns=7, rows=1, back=False),
@@ -1157,12 +1202,13 @@ def build_signal(collection, name, side, front):
         parts = [patch(s_front(0.79), s_side(LAMP_OUTER) - 0.006, LAMP_LOW + 0.006, lambda s: lamp_top(s) - 0.008, 0.014),
                  patch(s_front(0.490), s_front(0.580), 0.774, 0.806, 0.014)]
     else:
-        parts = [patch(s_side(-2.10), s_rear(0.668), 0.930, 1.010, 0.018)]
+        parts = [tail_lamp(*TAIL_AMBER, *TAIL_AMBER_ACROSS)]
     parts = [([(x * side, f, z) for x, f, z in points], faces) for points, faces in parts]
     points = [p for part in parts for p in part[0]]
     origin = tuple((min(p[i] for p in points) + max(p[i] for p in points)) / 2 for i in range(3))
+    inside = None if front else tuple(p * s - o for p, s, o in zip(TAIL_LAMP_INSIDE, (side, 1, 1), origin))
     for points, faces in parts:
-        lens.add(([tuple(p[i] - origin[i] for i in range(3)) for p in points], faces), "Signal_Amber")
+        lens.add(([tuple(p[i] - origin[i] for i in range(3)) for p in points], faces), "Signal_Amber", away_from=inside)
     return lens.finish(collection, origin)
 
 

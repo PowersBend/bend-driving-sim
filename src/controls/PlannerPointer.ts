@@ -1,6 +1,7 @@
 /** What the planner's pointer and keys ask for. Positions are client pixels. */
 export interface PlannerGestures {
-  press(x: number, y: number): void
+  /** True if the press took hold of something. Otherwise the drag moves the map. */
+  press(x: number, y: number): boolean
   drag(x: number, y: number): void
   release(): void
   /** A second finger turned the stroke into a camera move. */
@@ -28,8 +29,8 @@ const EDGE = 0.1
 interface Finger { x: number; y: number }
 
 /**
- * Mouse, touch and keys for the route planner. One finger or the left button draws; two fingers, the
- * other buttons and the wheel move the camera. Mounted only while planning, in place of the driving controls.
+ * Mouse, touch and keys for the route planner. One finger or the left button draws, or slides the map if
+ * there is nothing to draw with there; two fingers, the other buttons and the wheel move the camera. Mounted only while planning, in place of the driving controls.
  */
 export class PlannerPointer {
   private view: HTMLElement
@@ -94,10 +95,7 @@ export class PlannerPointer {
       this.mode = 'pinch'
     } else if (e.button === 2) this.mode = 'orbit'
     else if (e.button === 1) this.mode = 'pan'
-    else {
-      this.mode = 'draw'
-      this.to.press(e.clientX, e.clientY)
-    }
+    else this.mode = this.to.press(e.clientX, e.clientY) ? 'draw' : 'pan'
   }
 
   private onMove = (e: PointerEvent): void => {

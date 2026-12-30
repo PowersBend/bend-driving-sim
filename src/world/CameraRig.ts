@@ -43,6 +43,8 @@ const RETURN_RESPONSE = 3
 /** The planning view: a three-quarter look down from a crane. */
 const CRANE_PITCH = 60 * deg
 const CRANE_HEIGHT = 55
+/** The lowest a lesson is planned from, if everything fits. */
+const PLAN_HEIGHT = 22
 /** A lesson under way is watched from this high, looking this far ahead of the car. */
 const FOLLOW_HEIGHT = 30
 const FOLLOW_AHEAD = 8
@@ -164,10 +166,10 @@ export class CameraRig {
     Object.assign(this.crane, this.craneGoal)
   }
 
-  /** Lifts the camera to the closest view that shows every spot. */
-  raiseOver(spots: readonly { x: number; z: number }[], y: number, yaw: number): void {
+  /** Lifts the camera to the closest view that shows every spot, and as many `extras` as it can. */
+  raiseOver(spots: readonly { x: number; z: number }[], y: number, yaw: number, extras: readonly { x: number; z: number }[] = []): void {
     this.craneUp = true
-    Object.assign(this.craneGoal, fitCrane(spots, yaw, CRANE_PITCH, this.camera.fov * deg, this.camera.aspect, FOLLOW_HEIGHT / Math.sin(CRANE_PITCH)),
+    Object.assign(this.craneGoal, fitCrane(spots, yaw, CRANE_PITCH, this.camera.fov * deg, this.camera.aspect, PLAN_HEIGHT / Math.sin(CRANE_PITCH), extras),
       { pitch: CRANE_PITCH })
     this.craneHome = { x: this.craneGoal.x, y, z: this.craneGoal.z }
     this.framed = { x: this.craneGoal.x, z: this.craneGoal.z, distance: this.craneGoal.distance }

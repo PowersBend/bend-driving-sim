@@ -18,6 +18,8 @@ const STROKE_STEP = 1
 const LINE_SNAP = 4
 /** Pulled this far off the ribbon, a pin comes off. */
 const PULL_OFF = 14
+/** Half the width of any car, near enough for picking it with a finger. */
+const CAR_HALF_WIDTH = 0.95
 /** A plan still fits if the car has moved less than this since it was drawn. */
 const SAME_PLACE = 3
 
@@ -34,8 +36,10 @@ export interface LessonPlan {
   hint: string
 }
 const DRAW = 'Draw your route: drag from your car through the intersection.'
-const PINS = 'Now add pins: tap an action below, then tap the ribbon. Or drag it there.'
-const OFF_PLAN = 'You have left your planned route. Follow the ribbon back, or press P to plan again.'
+const LESSON_DRAW = 'Drag map to look around · Click your car to draw your path'
+const DRAG_NOW = 'Now drag from your car to the flag.'
+const PINS = 'Now add pins: tap an action below, then tap your path. Or drag it there.'
+const OFF_PLAN = 'You have left your planned route. Follow the line back, or press P to plan again.'
 
 export class SketchPlanner {
   path: PlannedPath | null = null
@@ -51,6 +55,8 @@ export class SketchPlanner {
   private selected: PlanPin | null = null
   private action: 'draw' | 'pin' | null = null
   private pulled = false
+  /** In a lesson, the car was tapped, so the next stroke may start anywhere. */
+  private penReady = false
   private car: Placed = { x: 0, y: 0, z: 0, heading: 0 }
   private origin: Placed | null = null
   private tip = DRAW
@@ -118,7 +124,7 @@ export class SketchPlanner {
   }
 
   private get drawTip(): string {
-    return this.lesson ? 'Draw your route: drag from your car to the flag.' : DRAW
+    return this.lesson ? LESSON_DRAW : DRAW
   }
 
   /** Back to ordinary driving with nothing on the road. */
@@ -152,7 +158,8 @@ export class SketchPlanner {
       this.tip = 'Draw your route first, then add pins to it.'
     } else {
       this.armed = this.armed === kind ? null : kind
-      this.tip = this.armed ? 'Tap the ribbon where you want it.' : this.pinTip
+      this.penReady = false
+      this.tip = this.armed ? 'Now tap your path where you want it.' : this.pinTip
     }
     this.changed()
   }
@@ -168,17 +175,29 @@ export class SketchPlanner {
 
   // -- pointer, in world meters; `reach` is how close counts as touching
 
-  press(p: Spot, reach: number): void {
-    if (this.phase !== 'planning') return
+  /** Meters from the car's body to a point. Zero on the car. */
+  fromCar(p: Spot): number {
+    const { x, z, heading } = this.car
+    const [sin, cos] = [Math.sin(heading), Math.cos(heading)]
+    const along = Math.abs((p.x - x) * sin + (p.z - z) * cos) - this.carLength / 2
+    const across = Math.abs((p.x - x) * cos - (p.z - z) * sin) - CAR_HALF_WIDTH
+    return Math.hypot(Math.max(0, along), Math.max(0, across))
+  }
+
+  /** True if this took hold of a pin or the pen. In a lesson, only the car starts a route. */
+  press(p: Spot, reach: number): boolean {
+    if (this.phase !== 'planning') return false
     this.pulled = false
     if (this.path && this.armed) {
       if (!this.place(this.armed, p, Math.max(6, reach))) {
-        this.tip = 'Tap on the ribbon itself to place the pin.'
+        this.tip = 'Tap right on your path to place the pin.'
         this.changed()
+        return false
       }
-      return
+      return true
     }
-    let nearest = reach
+    const fromCar = this.lesson ? this.fromCar(p) : Infinity
+    let nearest = Math.min(reach, fromCar)
     let grabbed: PlanPin | null = null
     for (const pin of this.pins) {
       const distance = Math.hypot(pin.x - p.x, pin.z - p.z)
@@ -190,12 +209,19 @@ export class SketchPlanner {
     if (grabbed) {
       this.action = 'pin'
       this.tip = grabbed.note
+    } else if (this.lesson && fromCar > reach && !this.penReady) {
+      this.changed()
+      return false
     } else {
       this.action = 'draw'
       this.stroke.length = 0
+      // A stroke begun elsewhere still sets off from the car.
+      if (this.lesson && fromCar > reach) this.stroke.push({ x: this.car.x, z: this.car.z })
       this.stroke.push({ x: p.x, z: p.z })
+      if (this.lesson) this.tip = DRAG_NOW
     }
     this.changed()
+    return true
   }
 
   drag(p: Spot): void {
@@ -220,6 +246,7 @@ export class SketchPlanner {
     if (action !== 'draw') return
     const stroke = this.stroke.splice(0)
     const length = stroke.reduce((sum, p, i) => (i ? sum + Math.hypot(p.x - stroke[i - 1].x, p.z - stroke[i - 1].z) : 0), 0)
+    this.penReady = false
     if (length >= MIN_STROKE) {
       const match = planFromSketch(this.network, stroke, this.car)
       if (match.ok && this.lesson && match.path.nearest(this.lesson.goal.x, this.lesson.goal.z).distance > 7) {
@@ -231,6 +258,9 @@ export class SketchPlanner {
         const lane = match.path.targets.find((t) => t.kind === 'lane')
         this.tip = lane ? `This route moves into the ${lane.side} lane first, so signal ${lane.side} early. ${this.pinTip}` : this.pinTip
       } else this.tip = match.reason
+    } else if (this.lesson) {
+      this.penReady = true
+      this.tip = DRAG_NOW
     } else if (this.path) this.tip = this.pinTip
     this.changed()
   }
@@ -307,7 +337,7 @@ export class SketchPlanner {
 
   private missingTip(): string {
     const names = this.missingNames
-    return names.length ? `Your plan still needs: ${names.join(', ')}. Look for the amber “?” on the ribbon.` : ''
+    return names.length ? `Your plan still needs: ${names.join(', ')}. Look for the amber “?” on your path.` : ''
   }
 
   // -- driving it
@@ -362,6 +392,7 @@ export class SketchPlanner {
     this.origin = null
     this.pins = []
     this.armed = this.selected = null
+    this.penReady = false
     this.stroke.length = 0
   }
 

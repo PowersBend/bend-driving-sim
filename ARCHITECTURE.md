@@ -142,12 +142,20 @@ It drives a second `VehiclePhysics` with ordinary steering and pedal inputs, and
 - `TextbookDriverAI.startLesson` drives the plan literally: it obeys lights and keeps its distance in its lane, but stops, yields and signals only where pinned. Stop, Yield and Check Bike Lane pins are gates that wait for GO.
 - The run ends before anyone could touch, so a lesson never shows a crash.
 - Passing needs the flag reached, no Yellow or Red, and no key pin left out. Lesson 6 unlocks after lessons 1 to 5. Progress is in `localStorage` under `bend-sim.course`.
-- The camera plans from the closest view that fits the car, junction, flag and hazards, follows at 30 m while the car moves, and backs off while it waits for GO, so the gap can be judged.
+- Planning a lesson, a drag moves the map unless it starts on the car (or follows a tap on it), which draws the route. `SketchPlanner.press` answers whether it took hold of anything, and `PlannerPointer` pans if not. The freeform sketch tool still draws from anywhere.
+- Lessons start about 38 m before their line, with the flag about 25 m past the exit. After changing `back` or `length`, copy the new `start` from `sceneFor`; a test compares them.
+- The camera plans from the closest view that centers the car, junction and flag. Hazards only decide which side it looks from (`craneFit.ts`). It follows at 30 m while the car moves, and backs off while it waits for GO, so the gap can be judged.
 
 **Instructor / Exam.** `planExam` searches the whole city's nav files for the shortest route through a stop sign, a flashing yellow left from 3rd Street, and the Reed Market & Bond roundabout. More than 25 m off the route, it replans what is left. Guided gives feedback as usual; Exam holds it until the report card. A pass needs the whole route, 80% or more, and no Red. "Watch Ghost Replay" is not a recording: the textbook driver takes the same stretch in live traffic, on its own clock.
 
 ## Lighting
 Filmic (ACES) tone mapping with soft shadows. `environment.ts` paints one sky, with rooftops and pines, that shiny materials reflect; it does not reflect live buildings. Lamps, overlays and the painted sky set `toneMapped: false` to keep their exact colors.
+
+## Hosting and offline use
+- Pushing to `main` runs `.github/workflows/deploy.yml`: tests, build, then GitHub Pages. The repo's Pages source must be set to GitHub Actions.
+- `vite.config.ts` takes the base path from the repo name in the workflow, and uses a relative one elsewhere.
+- The service worker caches every model and tile, about 37 MB, on the first visit. A new version takes over once every open copy is closed, so a tester who sees an old one should close the app and open it again.
+- `npm run dev` has no service worker. Use `npm run build` and `npm run preview` to try offline use.
 
 ## Planned systems
 - **HUD layers:** three event-driven layers totaling under 15% of the screen, clear of the center windshield.
@@ -161,5 +169,6 @@ Filmic (ACES) tone mapping with soft shadows. `environment.ts` paints one sky, w
 6. **Stage 6:** the Sketch-to-Spline planner.
 7. **Stage 7, modes:** intersection tutorials, the guided route and exam with a report card, and the mode switch.
    **Stage 7B:** closer tutorial camera, approach memory, sculpted traffic and people, street signs, curbs, the river, and lighting.
+   **Stage 8A, beta:** click-the-car drawing, closer lessons in plain English, one-piece tail lamps, offline app and GitHub Pages.
 8. **Expansion:** the full city and Highway 97, by widening the baker's bounds.
-9. **Release:** GitHub Pages hosting with offline PWA support.
+9. **Release:** after the beta.
